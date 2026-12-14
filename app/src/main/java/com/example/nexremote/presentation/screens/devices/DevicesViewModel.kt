@@ -339,6 +339,14 @@ class DevicesViewModel @Inject constructor(
     }
   }
 
+  fun openBluetoothDeviceRemote(device: TvDevice, onNavigateToRemote: () -> Unit) {
+    val active = sessionRepository.activeConnection.value as? ConnectionState.Connected
+    if (active?.device?.id != device.id) {
+      viewModelScope.launch { connectToDeviceUseCase(device) }
+    }
+    onNavigateToRemote()
+  }
+
   fun saveWaltonCompositeGroup(
     groupName: String,
     primaryBoxDeviceId: String,

@@ -16,9 +16,17 @@ class TvDriverRegistryImpl @Inject constructor(
   private val androidBoxDriver: AndroidTvBoxDriver,
   private val waltonSetupDriver: WaltonSetupDriver,
   private val adbNetworkDriver: AdbNetworkRemoteDriver,
+  private val bluetoothHidDriver: BluetoothHidRemoteDriver,
 ) : TvDriverRegistry {
   private val drivers: List<TvRemoteDriver> =
-    listOf(androidTvDriver, samsungDriver, androidBoxDriver, waltonSetupDriver, adbNetworkDriver)
+    listOf(
+      androidTvDriver,
+      samsungDriver,
+      androidBoxDriver,
+      waltonSetupDriver,
+      adbNetworkDriver,
+      bluetoothHidDriver,
+    )
 
   override fun driverFor(device: TvDevice): TvRemoteDriver {
     if (device.deviceType == DeviceType.WALTON_TV_WITH_BOX ||
@@ -36,6 +44,7 @@ class TvDriverRegistryImpl @Inject constructor(
       ProtocolType.ANDROID_BOX_BRIDGE -> androidBoxDriver
       ProtocolType.WALTON_COMPOSITE -> waltonSetupDriver
       ProtocolType.ADB_NETWORK -> adbNetworkDriver
+      ProtocolType.BLUETOOTH_HID -> bluetoothHidDriver
       ProtocolType.HDMI_CEC_BRIDGE,
       ProtocolType.IR_BLASTER,
       ProtocolType.UNCONFIGURED -> androidTvDriver

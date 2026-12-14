@@ -3,6 +3,7 @@ package com.example.nexremote
 import android.content.Context
 import androidx.lifecycle.SavedStateHandle
 import androidx.room.Room
+import com.example.nexremote.bluetoothhid.BluetoothHidManager
 import com.example.nexremote.core.common.DefaultDispatcherProvider
 import com.example.nexremote.core.diagnostics.ConnectionDiagnosticProvider
 import com.example.nexremote.core.diagnostics.ConnectionDiagnosticReport
@@ -340,6 +341,7 @@ class Phase4IntegrationQaTest {
           samsungProbe = samsungProbe,
           diagnosticProvider = fakeDiagProvider,
           diagnosticStore = diagStore,
+          bluetoothHidManager = BluetoothHidManager(context),
         )
 
       homeVm.forgetDevice("active_tv")

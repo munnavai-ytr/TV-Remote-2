@@ -14,6 +14,9 @@ import com.example.nexremote.bluetoothhid.TouchpadInputMode
 import com.example.nexremote.bluetoothhid.TouchpadPointerMath
 import com.example.nexremote.bluetoothhid.TouchpadScreen
 import com.example.nexremote.bluetoothhid.TouchpadViewModel
+import com.example.nexremote.domain.model.DeviceCapability
+import com.example.nexremote.domain.model.RemoteKey
+import com.example.nexremote.drivers.BluetoothHidRemoteDriver
 import com.example.nexremote.presentation.theme.NexRemoteTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -49,10 +52,10 @@ class BluetoothHidUnitTest {
   private val context: Context = RuntimeEnvironment.getApplication()
 
   @Test
-  fun `combo descriptor is exactly 101 bytes with keyboard report id 1 and mouse report id 2`() {
+  fun `combo descriptor is exactly 168 bytes with report ids 1 to 4`() {
     val desc = HidDescriptors.COMBO_REPORT_DESCRIPTOR
-    assertEquals(101, desc.size)
-    // Starts with Keyboard Usage Page / Usage / Collection Application / Report ID 1
+    assertEquals(168, desc.size)
+    // Keyboard starts at 0 with Report ID 1
     assertEquals(0x05.toByte(), desc[0])
     assertEquals(0x01.toByte(), desc[1])
     assertEquals(0x09.toByte(), desc[2])
@@ -66,18 +69,43 @@ class BluetoothHidUnitTest {
     assertEquals(0x02.toByte(), desc[50])
     assertEquals(0x85.toByte(), desc[53])
     assertEquals(0x02.toByte(), desc[54])
+    // Consumer control starts at offset 116 with Report ID 3 at offset 122-123
+    assertEquals(0x05.toByte(), desc[116])
+    assertEquals(0x0C.toByte(), desc[117])
+    assertEquals(0x85.toByte(), desc[122])
+    assertEquals(0x03.toByte(), desc[123])
+    // System control starts at offset 141 with Report ID 4 at offset 147-148
+    assertEquals(0x05.toByte(), desc[141])
+    assertEquals(0x01.toByte(), desc[142])
+    assertEquals(0x09.toByte(), desc[143])
+    assertEquals(0x80.toByte(), desc[144])
+    assertEquals(0x85.toByte(), desc[147])
+    assertEquals(0x04.toByte(), desc[148])
   }
 
   @Test
-  fun `keyboard and mouse reports produce expected byte layouts and delta splitting`() {
+  fun `keyboard mouse consumer and system control reports produce expected byte layouts`() {
     assertArrayEquals(
       byteArrayOf(0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00),
       HidDescriptors.keyboardReport(HidKeyMap.MOD_LEFT_SHIFT, 0x04),
     )
     assertArrayEquals(ByteArray(8), HidDescriptors.emptyKeyboardReport())
     assertArrayEquals(
-      byteArrayOf(0x01, 127, -127, 2),
-      HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_LEFT, 200, -200, 2),
+      byteArrayOf(0x01, 127, -127, 2, -3),
+      HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_LEFT, 200, -200, 2, -3),
+    )
+    assertArrayEquals(
+      byteArrayOf(0xE9.toByte(), 0x00.toByte()),
+      HidDescriptors.consumerReport(HidDescriptors.CONSUMER_USAGE_VOLUME_UP),
+    )
+    assertArrayEquals(
+      byteArrayOf(0x24.toByte(), 0x02.toByte()),
+      HidDescriptors.consumerReport(HidDescriptors.CONSUMER_USAGE_BACK),
+    )
+    assertArrayEquals(ByteArray(2), HidDescriptors.emptyConsumerReport())
+    assertArrayEquals(
+      byteArrayOf(0x01),
+      HidDescriptors.systemControlReport(HidDescriptors.SYSTEM_CONTROL_POWER_DOWN),
     )
 
     val chunks = HidDescriptors.splitDeltaChunks(300, -300)
@@ -150,12 +178,57 @@ class BluetoothHidUnitTest {
   }
 
   @Test
-  fun `pointer acceleration scales smoothly from 1x to 3x`() {
+  fun `pointer acceleration scales from 1x to 3x and scroll gain scales from 1x to 4x`() {
     assertEquals(1.0f, TouchpadPointerMath.computeAccelerationGain(0f), 0.001f)
     assertEquals(1.0f, TouchpadPointerMath.computeAccelerationGain(40f), 0.001f)
     val mid = TouchpadPointerMath.computeAccelerationGain(500f)
     assertTrue(mid > 1.2f && mid < 2.8f)
     assertEquals(3.0f, TouchpadPointerMath.computeAccelerationGain(1200f), 0.001f)
+
+    assertEquals(1.0f, TouchpadPointerMath.computeScrollGain(0f), 0.001f)
+    assertEquals(1.0f, TouchpadPointerMath.computeScrollGain(60f), 0.001f)
+    val scrollMid = TouchpadPointerMath.computeScrollGain(640f)
+    assertTrue(scrollMid > 1.5f && scrollMid < 3.5f)
+    assertEquals(4.0f, TouchpadPointerMath.computeScrollGain(1500f), 0.001f)
+  }
+
+  @Test
+  fun `bluetooth hid remote driver exposes required capabilities and exact key mappings`() {
+    val driver = BluetoothHidRemoteDriver(BluetoothHidManager(context))
+    assertEquals(
+      setOf(
+        DeviceCapability.DPAD_NAVIGATION,
+        DeviceCapability.VOLUME_CONTROL,
+        DeviceCapability.POWER_CONTROL,
+        DeviceCapability.TEXT_INPUT,
+        DeviceCapability.MEDIA_PLAYBACK,
+      ),
+      driver.supportedCapabilities,
+    )
+    assertEquals(HidKeyMap.KEY_UP_ARROW, driver.mapKeyboardKey(RemoteKey.UP))
+    assertEquals(HidKeyMap.KEY_DOWN_ARROW, driver.mapKeyboardKey(RemoteKey.DOWN))
+    assertEquals(HidKeyMap.KEY_LEFT_ARROW, driver.mapKeyboardKey(RemoteKey.LEFT))
+    assertEquals(HidKeyMap.KEY_RIGHT_ARROW, driver.mapKeyboardKey(RemoteKey.RIGHT))
+    assertEquals(HidKeyMap.KEY_ENTER, driver.mapKeyboardKey(RemoteKey.OK))
+    assertEquals(HidKeyMap.KEY_ENTER, driver.mapKeyboardKey(RemoteKey.ENTER))
+    assertEquals(HidKeyMap.KEY_BACKSPACE, driver.mapKeyboardKey(RemoteKey.BACKSPACE))
+    assertNull(driver.mapKeyboardKey(RemoteKey.INPUT_SOURCE))
+
+    assertEquals(0x0224, driver.mapConsumerUsage(RemoteKey.BACK))
+    assertEquals(0x0223, driver.mapConsumerUsage(RemoteKey.HOME))
+    assertEquals(0x0040, driver.mapConsumerUsage(RemoteKey.MENU))
+    assertEquals(0x00E9, driver.mapConsumerUsage(RemoteKey.VOLUME_UP))
+    assertEquals(0x00EA, driver.mapConsumerUsage(RemoteKey.VOLUME_DOWN))
+    assertEquals(0x00E2, driver.mapConsumerUsage(RemoteKey.MUTE))
+    assertEquals(0x00B0, driver.mapConsumerUsage(RemoteKey.PLAY))
+    assertEquals(0x00B1, driver.mapConsumerUsage(RemoteKey.PAUSE))
+    assertEquals(0x00CD, driver.mapConsumerUsage(RemoteKey.PLAY_PAUSE))
+    assertEquals(0x00B7, driver.mapConsumerUsage(RemoteKey.STOP))
+    assertEquals(0x00B4, driver.mapConsumerUsage(RemoteKey.REWIND))
+    assertEquals(0x00B3, driver.mapConsumerUsage(RemoteKey.FAST_FORWARD))
+    assertEquals(0x009C, driver.mapConsumerUsage(RemoteKey.CHANNEL_UP))
+    assertEquals(0x009D, driver.mapConsumerUsage(RemoteKey.CHANNEL_DOWN))
+    assertNull(driver.mapConsumerUsage(RemoteKey.INPUT_SOURCE))
   }
 
   @Test
@@ -241,7 +314,16 @@ class BluetoothHidUnitTest {
         .assertIsDisplayed()
     } else {
       composeRule.onNodeWithTag("bt_touchpad_surface").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_touchpad_scroll_strip").assertIsDisplayed()
       composeRule.onNodeWithTag("bt_touchpad_status_pill").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_touchpad_dock").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_dock_back").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_dock_home").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_dock_vol_down").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_dock_vol_up").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_dock_mute").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_dock_play_pause").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_dock_more").assertIsDisplayed()
       composeRule.onNodeWithTag("bt_touchpad_mode_toggle").assertIsDisplayed()
       composeRule.onNodeWithText("Not connected - tap to connect").assertIsDisplayed()
     }

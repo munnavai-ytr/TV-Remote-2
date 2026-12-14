@@ -12,6 +12,7 @@ data class TvDevice(
   val isPaired: Boolean,
   val credentialRefId: String? = null,
   val secondaryDeviceId: String? = null,
+  val bluetoothAddress: String? = null,
   val isConnected: Boolean = false,
   val capabilities: Set<DeviceCapability> = emptySet(),
 )

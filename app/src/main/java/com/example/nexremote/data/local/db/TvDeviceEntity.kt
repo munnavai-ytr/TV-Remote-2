@@ -20,6 +20,7 @@ data class TvDeviceEntity(
   val isPaired: Boolean,
   val credentialRefId: String?,
   val secondaryDeviceId: String?,
+  val bluetoothAddress: String? = null,
 )
 
 @Entity(tableName = "walton_groups")
@@ -51,6 +52,7 @@ fun TvDeviceEntity.toDomain(
     isPaired = isPaired,
     credentialRefId = credentialRefId,
     secondaryDeviceId = secondaryDeviceId,
+    bluetoothAddress = bluetoothAddress,
     isConnected = isConnected,
     capabilities = capabilities,
   )
@@ -68,4 +70,5 @@ fun TvDevice.toEntity(): TvDeviceEntity =
     isPaired = isPaired,
     credentialRefId = credentialRefId,
     secondaryDeviceId = secondaryDeviceId,
+    bluetoothAddress = bluetoothAddress,
   )

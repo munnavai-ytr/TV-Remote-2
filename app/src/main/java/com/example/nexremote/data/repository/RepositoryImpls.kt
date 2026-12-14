@@ -307,9 +307,10 @@ class RemoteSessionRepositoryImpl @Inject constructor(
 
     var resultState = driver.connect(effectiveDevice)
 
-    // Unified Smart Connect fallback: never stop at first failure for non-ADB/non-Walton devices
+    // Unified Smart Connect fallback: never stop at first failure for non-ADB/non-Walton/non-BT devices
     if (resultState !is ConnectionState.Connected &&
       effectiveDevice.protocol != ProtocolType.ADB_NETWORK &&
+      effectiveDevice.protocol != ProtocolType.BLUETOOTH_HID &&
       effectiveDevice.protocol != ProtocolType.WALTON_COMPOSITE &&
       effectiveDevice.deviceType != DeviceType.WALTON_TV_WITH_BOX &&
       !effectiveDevice.ipAddress.isNullOrBlank()

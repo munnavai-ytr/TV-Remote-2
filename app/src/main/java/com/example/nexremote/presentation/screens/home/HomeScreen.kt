@@ -1,8 +1,10 @@
 package com.example.nexremote.presentation.screens.home
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,6 +18,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bluetooth
@@ -36,6 +40,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,10 +48,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.nexremote.bluetoothhid.HidConnectionState
 import com.example.nexremote.core.network.LocalNetworkAccessStatus
 import com.example.nexremote.domain.model.CompatibilityStatus
 import com.example.nexremote.domain.model.ConnectionState
@@ -64,6 +72,7 @@ import com.example.nexremote.presentation.components.SectionHeader
 import com.example.nexremote.presentation.theme.AmberSignal
 import com.example.nexremote.presentation.theme.EmeraldOnline
 import com.example.nexremote.presentation.theme.HairlineBorder
+import com.example.nexremote.presentation.theme.MutedTertiary
 import com.example.nexremote.presentation.theme.NexMonoTextStyle
 import com.example.nexremote.presentation.theme.NexSpacing
 
@@ -109,24 +118,67 @@ fun HomeScreen(
       verticalArrangement = Arrangement.spacedBy(NexSpacing.lg),
     ) {
       item {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Column {
-            Text(
-              text = "NEXREMOTE",
-              style = MaterialTheme.typography.displaySmall,
-              color = MaterialTheme.colorScheme.onBackground,
-            )
-            Text(
-              text = "UNIVERSAL TV COMMAND",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.primary,
-            )
+        Column(verticalArrangement = Arrangement.spacedBy(NexSpacing.sm)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column {
+              Text(
+                text = "NEXREMOTE",
+                style = MaterialTheme.typography.displaySmall,
+                color = MaterialTheme.colorScheme.onBackground,
+              )
+              Text(
+                text = "UNIVERSAL TV COMMAND",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+              )
+            }
+            ConnectionStatusPill(connectionState = state.connectionState)
           }
-          ConnectionStatusPill(connectionState = state.connectionState)
+
+          val btConnected = state.btConnectionState == HidConnectionState.CONNECTED
+          val btChipColor = if (btConnected) EmeraldOnline else MutedTertiary
+          val btChipText =
+            if (btConnected) {
+              "Bluetooth: ${state.btConnectedDeviceName ?: "Connected"}"
+            } else {
+              "Bluetooth: not connected"
+            }
+          Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, HairlineBorder),
+            modifier =
+              Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(999.dp))
+                .clickable { onNavigateToBluetoothTouchpad() }
+                .testTag("home_bluetooth_status_chip"),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Box(
+                modifier =
+                  Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(btChipColor),
+              )
+              Text(
+                text = btChipText,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
         }
       }
 
@@ -453,6 +505,12 @@ fun HomeScreen(
               onDetailsClick = onNavigateToDeviceDetails,
               onRenameClick = { renameTarget = device },
               onForgetClick = { viewModel.forgetDevice(device.id) },
+              onCardClick =
+                if (device.protocol == ProtocolType.BLUETOOTH_HID) {
+                  { viewModel.openBluetoothDeviceRemote(device, onNavigateToRemote) }
+                } else {
+                  null
+                },
             )
           }
         }
@@ -474,6 +532,12 @@ fun HomeScreen(
               onDetailsClick = onNavigateToDeviceDetails,
               onRenameClick = { renameTarget = device },
               onForgetClick = { viewModel.forgetDevice(device.id) },
+              onCardClick =
+                if (device.protocol == ProtocolType.BLUETOOTH_HID) {
+                  { viewModel.openBluetoothDeviceRemote(device, onNavigateToRemote) }
+                } else {
+                  null
+                },
             )
           }
         }

@@ -1,15 +1,22 @@
 package com.example
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.nexremote.bluetoothhid.BluetoothHidManager
 import com.example.nexremote.data.repository.AutoReconnectCoordinator
 import com.example.nexremote.domain.model.AppSettings
 import com.example.nexremote.domain.repository.SettingsRepository
@@ -22,10 +29,12 @@ import javax.inject.Inject
 class MainActivity : ComponentActivity() {
   @Inject lateinit var settingsRepository: SettingsRepository
   @Inject lateinit var autoReconnectCoordinator: AutoReconnectCoordinator
+  @Inject lateinit var bluetoothHidManager: BluetoothHidManager
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     autoReconnectCoordinator.start()
+    ensureBluetoothHidSession()
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
       navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -33,6 +42,22 @@ class MainActivity : ComponentActivity() {
     setContent {
       val settings by
         settingsRepository.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
+
+      val notificationPermissionLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+          // Connection remains functional even if notification permission is denied.
+        }
+
+      LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+          ContextCompat.checkSelfPermission(
+            this@MainActivity,
+            Manifest.permission.POST_NOTIFICATIONS,
+          ) != PackageManager.PERMISSION_GRANTED
+        ) {
+          notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+      }
 
       LaunchedEffect(settings.keepScreenAwake) {
         if (settings.keepScreenAwake) {
@@ -43,6 +68,18 @@ class MainActivity : ComponentActivity() {
       }
 
       NexRemoteTheme { NexRemoteRootScaffold() }
+    }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    ensureBluetoothHidSession()
+  }
+
+  private fun ensureBluetoothHidSession() {
+    bluetoothHidManager.refreshEnvironmentState()
+    if (bluetoothHidManager.hasRequiredRuntimePermissions()) {
+      bluetoothHidManager.startSession()
     }
   }
 }

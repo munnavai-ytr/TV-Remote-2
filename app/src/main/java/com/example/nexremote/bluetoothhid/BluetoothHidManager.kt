@@ -23,6 +23,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
@@ -50,7 +51,10 @@ class BluetoothHidManager @Inject constructor(
   companion object {
     private const val PREFS_NAME = "nexremote_bluetooth_hid_prefs"
     private const val KEY_LAST_DEVICE_ADDRESS = "last_device_address"
+    private const val KEY_LAST_DEVICE_NAME = "last_device_name"
     private const val UNSUPPORTED_MESSAGE = "This phone does not support Bluetooth mouse/keyboard mode"
+    private const val DROP_RETRY_DELAY_MS = 3_000L
+    private const val MAX_DROP_RETRY_ATTEMPTS = 4
   }
 
   private val prefs by lazy {
@@ -90,6 +94,12 @@ class BluetoothHidManager @Inject constructor(
   @Volatile private var reportScope: CoroutineScope? = null
   @Volatile private var heldMouseButtons: Int = HidDescriptors.MOUSE_BUTTON_NONE
   @Volatile private var pendingConnectAddress: String? = null
+  @Volatile private var queuedConnectAddress: String? = null
+  @Volatile private var userInitiatedDisconnect: Boolean = false
+  @Volatile private var reconnectJob: Job? = null
+
+  private val _isUserDisconnected = MutableStateFlow(false)
+  val isUserDisconnected: StateFlow<Boolean> = _isUserDisconnected.asStateFlow()
 
   private val bluetoothStateReceiver =
     object : BroadcastReceiver() {
@@ -108,6 +118,9 @@ class BluetoothHidManager @Inject constructor(
                 startSession()
               }
             } else {
+              reconnectJob?.cancel()
+              reconnectJob = null
+              stopConnectedForegroundService()
               tearDownProxyOnly()
             }
           }
@@ -229,6 +242,9 @@ class BluetoothHidManager @Inject constructor(
   }
 
   fun stopSession() {
+    reconnectJob?.cancel()
+    reconnectJob = null
+    stopConnectedForegroundService()
     unregisterBluetoothReceiverSafely()
     releaseHeldMouseButtonsSync()
     tearDownProxyOnly()
@@ -238,6 +254,8 @@ class BluetoothHidManager @Inject constructor(
     reportDispatcher = null
     _errorMessage.value = null
   }
+
+  fun lastConnectedDeviceAddress(): String? = prefs.getString(KEY_LAST_DEVICE_ADDRESS, null)
 
   fun connectToDevice(address: String) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
@@ -249,17 +267,31 @@ class BluetoothHidManager @Inject constructor(
       _errorMessage.value = "Bluetooth permission is required before connecting."
       return
     }
+    userInitiatedDisconnect = false
+    _isUserDisconnected.value = false
+    reconnectJob?.cancel()
+    reconnectJob = null
     val controller = sessionP
     if (controller == null || !_registered.value) {
-      _errorMessage.value = "Bluetooth HID profile is still registering. Try again in a moment."
+      queuedConnectAddress = address
+      if (controller == null) {
+        startSession()
+      }
       return
     }
+    queuedConnectAddress = null
     controller.connectAddress(address)
   }
 
   fun disconnectActiveDevice() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+    userInitiatedDisconnect = true
+    _isUserDisconnected.value = true
+    queuedConnectAddress = null
+    reconnectJob?.cancel()
+    reconnectJob = null
     releaseHeldMouseButtonsSync()
+    stopConnectedForegroundService()
     sessionP?.disconnectActive()
   }
 
@@ -276,17 +308,26 @@ class BluetoothHidManager @Inject constructor(
     }
   }
 
-  fun sendMouseScroll(wheelDelta: Int) {
+  fun sendMouseScroll(wheelDelta: Int, panDelta: Int = 0) {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
-    if (wheelDelta == 0) return
+    if (wheelDelta == 0 && panDelta == 0) return
     val scope = reportScope ?: return
     scope.launch {
       if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      var remaining = wheelDelta
-      while (remaining != 0) {
-        val step = remaining.coerceIn(-127, 127)
-        sendMouseReportInternal(buttons = heldMouseButtons, dx = 0, dy = 0, wheel = step)
-        remaining -= step
+      var remWheel = wheelDelta
+      var remPan = panDelta
+      while (remWheel != 0 || remPan != 0) {
+        val stepWheel = remWheel.coerceIn(-127, 127)
+        val stepPan = remPan.coerceIn(-127, 127)
+        sendMouseReportInternal(
+          buttons = heldMouseButtons,
+          dx = 0,
+          dy = 0,
+          wheel = stepWheel,
+          pan = stepPan,
+        )
+        remWheel -= stepWheel
+        remPan -= stepPan
       }
     }
   }
@@ -346,11 +387,61 @@ class BluetoothHidManager @Inject constructor(
     }
   }
 
-  private fun sendMouseReportInternal(buttons: Int, dx: Int, dy: Int, wheel: Int) {
+  fun sendKeyDown(modifier: Byte, keyCode: Byte) {
+    if (_connectionState.value != HidConnectionState.CONNECTED) return
+    val scope = reportScope ?: return
+    scope.launch {
+      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
+      sendKeyboardReportInternal(HidDescriptors.keyboardReport(modifier, keyCode))
+    }
+  }
+
+  fun sendKeyRelease() {
+    if (_connectionState.value != HidConnectionState.CONNECTED) return
+    val scope = reportScope ?: return
+    scope.launch {
+      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
+      sendKeyboardReportInternal(HidDescriptors.emptyKeyboardReport())
+    }
+  }
+
+  fun sendConsumerKey(usageId: Int) {
+    if (_connectionState.value != HidConnectionState.CONNECTED) return
+    val scope = reportScope ?: return
+    scope.launch {
+      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
+      sendConsumerReportInternal(HidDescriptors.consumerReport(usageId))
+      delay(40L)
+      sendConsumerReportInternal(HidDescriptors.emptyConsumerReport())
+    }
+  }
+
+  fun sendPowerDown() {
+    if (_connectionState.value != HidConnectionState.CONNECTED) return
+    val scope = reportScope ?: return
+    scope.launch {
+      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
+      sendSystemControlReportInternal(
+        HidDescriptors.systemControlReport(HidDescriptors.SYSTEM_CONTROL_POWER_DOWN)
+      )
+      delay(150L)
+      sendSystemControlReportInternal(
+        HidDescriptors.systemControlReport(HidDescriptors.SYSTEM_CONTROL_NONE)
+      )
+    }
+  }
+
+  private fun sendMouseReportInternal(
+    buttons: Int,
+    dx: Int,
+    dy: Int,
+    wheel: Int,
+    pan: Int = 0,
+  ) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
     sessionP?.sendReport(
       reportId = HidDescriptors.REPORT_ID_MOUSE,
-      data = HidDescriptors.mouseReport(buttons, dx, dy, wheel),
+      data = HidDescriptors.mouseReport(buttons, dx, dy, wheel, pan),
     )
   }
 
@@ -358,6 +449,22 @@ class BluetoothHidManager @Inject constructor(
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
     sessionP?.sendReport(
       reportId = HidDescriptors.REPORT_ID_KEYBOARD,
+      data = data,
+    )
+  }
+
+  private fun sendConsumerReportInternal(data: ByteArray) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+    sessionP?.sendReport(
+      reportId = HidDescriptors.REPORT_ID_CONSUMER,
+      data = data,
+    )
+  }
+
+  private fun sendSystemControlReportInternal(data: ByteArray) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+    sessionP?.sendReport(
+      reportId = HidDescriptors.REPORT_ID_SYSTEM_CONTROL,
       data = data,
     )
   }
@@ -370,7 +477,7 @@ class BluetoothHidManager @Inject constructor(
       ) {
         sessionP?.sendReport(
           reportId = HidDescriptors.REPORT_ID_MOUSE,
-          data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_NONE, 0, 0, 0),
+          data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_NONE, 0, 0, 0, 0),
         )
       }
     }
@@ -432,6 +539,38 @@ class BluetoothHidManager @Inject constructor(
     }
   }
 
+    private fun scheduleDropReconnect(address: String?) {
+      if (userInitiatedDisconnect || address.isNullOrBlank()) return
+      if (reconnectJob?.isActive == true) return
+      val scope = reportScope ?: return
+      reconnectJob =
+        scope.launch {
+          repeat(MAX_DROP_RETRY_ATTEMPTS) {
+            delay(DROP_RETRY_DELAY_MS)
+            if (userInitiatedDisconnect) return@launch
+            if (_connectionState.value == HidConnectionState.CONNECTED) return@launch
+            if (!_registered.value || !hasConnectPermission()) return@launch
+            val adapter = getBluetoothAdapter() ?: return@launch
+            if (!runCatching { adapter.isEnabled }.getOrDefault(false)) return@launch
+            val controller = sessionP ?: return@launch
+            controller.connectAddress(address)
+          }
+        }
+    }
+
+    private fun startConnectedForegroundService(deviceName: String) {
+      runCatching {
+        val intent = BluetoothHidService.createStartIntent(context, deviceName)
+        ContextCompat.startForegroundService(context, intent)
+      }
+    }
+
+    private fun stopConnectedForegroundService() {
+      runCatching {
+        context.stopService(Intent(context, BluetoothHidService::class.java))
+      }
+    }
+
   @RequiresApi(Build.VERSION_CODES.P)
   private inner class HidSessionController(
     private val adapter: BluetoothAdapter,
@@ -443,8 +582,8 @@ class BluetoothHidManager @Inject constructor(
 
     private val sdpSettings =
       BluetoothHidDeviceAppSdpSettings(
-        "NexRemote",
-        "Touchpad and Keyboard",
+        "NexRemote Pro",
+        "Touchpad, Keyboard and Media Remote",
         "NexRemote",
         BluetoothHidDevice.SUBCLASS1_COMBO,
         HidDescriptors.COMBO_REPORT_DESCRIPTOR,
@@ -461,6 +600,7 @@ class BluetoothHidManager @Inject constructor(
             _connectionState.value = HidConnectionState.DISCONNECTED
             _connectedDeviceName.value = null
             _connectedDeviceAddress.value = null
+            stopConnectedForegroundService()
             return
           }
 
@@ -474,12 +614,15 @@ class BluetoothHidManager @Inject constructor(
             }
           }
 
-          // Auto-reconnect to the last connected bonded device after registration succeeds
-          val lastAddress = prefs.getString(KEY_LAST_DEVICE_ADDRESS, null)
-          if (!lastAddress.isNullOrBlank() && activeHostDevice == null) {
+          // Connect queued device or auto-reconnect to the last connected bonded device after registration
+          val targetAddress =
+            queuedConnectAddress?.also { queuedConnectAddress = null }
+              ?: prefs.getString(KEY_LAST_DEVICE_ADDRESS, null)
+                ?.takeIf { !userInitiatedDisconnect }
+          if (!targetAddress.isNullOrBlank() && activeHostDevice == null) {
             try {
               val bondedTarget =
-                adapter.bondedDevices?.firstOrNull { it.address == lastAddress }
+                adapter.bondedDevices?.firstOrNull { it.address == targetAddress }
               if (bondedTarget != null) {
                 connectDevice(bondedTarget)
               }
@@ -511,15 +654,18 @@ class BluetoothHidManager @Inject constructor(
             }
             BluetoothProfile.STATE_DISCONNECTED -> {
               val addr = device?.address ?: pendingConnectAddress
+              val previousActiveAddr = activeHostDevice?.address
+              val wasConnectedDrop = previousActiveAddr != null && (addr == null || addr == previousActiveAddr)
               val wasPendingOrSame =
                 addr != null &&
-                  (addr == pendingConnectAddress || addr == activeHostDevice?.address)
-              if (activeHostDevice?.address == addr || activeHostDevice == null) {
+                  (addr == pendingConnectAddress || addr == previousActiveAddr)
+              if (previousActiveAddr == addr || activeHostDevice == null) {
                 heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
                 activeHostDevice = null
                 _connectionState.value = HidConnectionState.DISCONNECTED
                 _connectedDeviceName.value = null
                 _connectedDeviceAddress.value = null
+                stopConnectedForegroundService()
               }
               if (addr != null) {
                 val label =
@@ -537,6 +683,9 @@ class BluetoothHidManager @Inject constructor(
                   pendingConnectAddress = null
                 }
               }
+              if (wasConnectedDrop && !userInitiatedDisconnect) {
+                scheduleDropReconnect(addr ?: previousActiveAddr)
+              }
             }
           }
         }
@@ -553,7 +702,11 @@ class BluetoothHidManager @Inject constructor(
             val report =
               when (id.toInt()) {
                 HidDescriptors.REPORT_ID_MOUSE ->
-                  HidDescriptors.mouseReport(heldMouseButtons, 0, 0, 0)
+                  HidDescriptors.mouseReport(heldMouseButtons, 0, 0, 0, 0)
+                HidDescriptors.REPORT_ID_CONSUMER ->
+                  HidDescriptors.emptyConsumerReport()
+                HidDescriptors.REPORT_ID_SYSTEM_CONTROL ->
+                  HidDescriptors.systemControlReport(HidDescriptors.SYSTEM_CONTROL_NONE)
                 else -> HidDescriptors.emptyKeyboardReport()
               }
             hidDevice?.replyReport(device, type, id, report)
@@ -592,14 +745,19 @@ class BluetoothHidManager @Inject constructor(
         override fun onVirtualCableUnplug(device: BluetoothDevice?) {
           if (closed) return
           heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
+          val unpluggedAddr = device?.address ?: activeHostDevice?.address
           if (device == null || activeHostDevice?.address == device.address) {
             activeHostDevice = null
             _connectionState.value = HidConnectionState.DISCONNECTED
             _connectedDeviceName.value = null
             _connectedDeviceAddress.value = null
+            stopConnectedForegroundService()
           }
           device?.address?.let { addr ->
             _deviceConnectStates.value = _deviceConnectStates.value - addr
+          }
+          if (!userInitiatedDisconnect) {
+            scheduleDropReconnect(unpluggedAddr)
           }
         }
       }
@@ -637,6 +795,7 @@ class BluetoothHidManager @Inject constructor(
           _connectionState.value = HidConnectionState.DISCONNECTED
           _connectedDeviceName.value = null
           _connectedDeviceAddress.value = null
+          stopConnectedForegroundService()
         }
       }
 
@@ -698,6 +857,10 @@ class BluetoothHidManager @Inject constructor(
 
     @SuppressLint("MissingPermission")
     private fun handleConnected(device: BluetoothDevice) {
+      userInitiatedDisconnect = false
+      _isUserDisconnected.value = false
+      reconnectJob?.cancel()
+      reconnectJob = null
       activeHostDevice = device
       pendingConnectAddress = null
       val displayName =
@@ -707,7 +870,11 @@ class BluetoothHidManager @Inject constructor(
       _connectedDeviceAddress.value = device.address
       _deviceConnectStates.value = mapOf(device.address to "Connected")
       _errorMessage.value = null
-      prefs.edit().putString(KEY_LAST_DEVICE_ADDRESS, device.address).apply()
+      prefs.edit()
+        .putString(KEY_LAST_DEVICE_ADDRESS, device.address)
+        .putString(KEY_LAST_DEVICE_NAME, displayName)
+        .apply()
+      startConnectedForegroundService(displayName)
     }
 
     @SuppressLint("MissingPermission")

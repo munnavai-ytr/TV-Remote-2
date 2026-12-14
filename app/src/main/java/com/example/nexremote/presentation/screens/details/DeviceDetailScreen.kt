@@ -133,26 +133,30 @@ fun DeviceDetailScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(NexSpacing.sm),
           ) {
-            val isAdbDevice =
+            val isDirectProtocol =
               state.savedDevice?.protocol == ProtocolType.ADB_NETWORK ||
+                state.savedDevice?.protocol == ProtocolType.BLUETOOTH_HID ||
                 state.discoveredDevice?.protocolHint == ProtocolType.ADB_NETWORK
             Button(
               onClick = {
                 val target = viewModel.buildOrSaveTargetDevice()
-                if (target.protocol == ProtocolType.ADB_NETWORK) {
+                if (target.protocol == ProtocolType.ADB_NETWORK ||
+                  target.protocol == ProtocolType.BLUETOOTH_HID
+                ) {
                   viewModel.connectDirectDevice(target, onNavigateToRemote)
                 } else {
                   onPairDevice(target)
                 }
               },
-              enabled = state.hostAddress.isNotBlank(),
+              enabled = state.hostAddress.isNotBlank() ||
+                state.savedDevice?.protocol == ProtocolType.BLUETOOTH_HID,
               modifier = Modifier.weight(1f).testTag("device_detail_connect_button"),
             ) {
               Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
               Text(
                 when {
-                  isAdbDevice -> "Connect"
+                  isDirectProtocol -> "Connect"
                   state.savedDevice?.isPaired == true -> "Reconnect / Pair"
                   else -> "Pair & Connect"
                 }

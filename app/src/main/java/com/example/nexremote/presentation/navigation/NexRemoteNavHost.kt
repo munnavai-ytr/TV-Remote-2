@@ -113,7 +113,9 @@ fun NexRemoteRootScaffold(
   }
 
   fun navigateToPairing(device: TvDevice) {
-    if (device.protocol == ProtocolType.ADB_NETWORK) {
+    if (device.protocol == ProtocolType.ADB_NETWORK ||
+      device.protocol == ProtocolType.BLUETOOTH_HID
+    ) {
       navigateTopLevel(NexRemoteRoute.Remote)
       return
     }

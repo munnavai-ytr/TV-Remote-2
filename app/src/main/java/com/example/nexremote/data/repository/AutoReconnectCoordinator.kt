@@ -1,15 +1,19 @@
 package com.example.nexremote.data.repository
 
+import com.example.nexremote.bluetoothhid.BluetoothHidManager
+import com.example.nexremote.bluetoothhid.HidConnectionState
 import com.example.nexremote.core.common.DispatcherProvider
 import com.example.nexremote.core.common.NexRemoteLogger
 import com.example.nexremote.core.network.NetworkMonitor
 import com.example.nexremote.domain.model.ConnectionState
+import com.example.nexremote.domain.model.DeviceBrand
 import com.example.nexremote.domain.model.DeviceType
 import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.domain.repository.DeviceRepository
 import com.example.nexremote.domain.repository.RemoteSessionRepository
 import com.example.nexremote.domain.repository.SettingsRepository
+import com.example.nexremote.drivers.BluetoothHidRemoteDriver
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -17,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -35,7 +40,7 @@ object ReconnectBackoffPolicy {
 
 /**
  * Coordinates automatic reconnection to the last paired Android TV / Google TV / compatible Box
- * on app startup and Wi-Fi recovery, using bounded exponential backoff without infinite loops.
+ * (including persistent Bluetooth HID boxes) on app startup and connectivity recovery.
  */
 @Singleton
 class AutoReconnectCoordinator @Inject constructor(
@@ -43,6 +48,7 @@ class AutoReconnectCoordinator @Inject constructor(
   private val sessionRepository: RemoteSessionRepository,
   private val settingsRepository: SettingsRepository,
   private val networkMonitor: NetworkMonitor,
+  private val bluetoothHidManager: BluetoothHidManager,
   dispatchers: DispatcherProvider,
 ) {
   private val scope = CoroutineScope(SupervisorJob() + dispatchers.io)
@@ -52,42 +58,108 @@ class AutoReconnectCoordinator @Inject constructor(
   fun start() {
     if (!started.compareAndSet(false, true)) return
 
+    // 0. Persist connected Bluetooth HID box as a saved device and sync RemoteSessionRepository
+    scope.launch {
+      combine(
+        bluetoothHidManager.connectionState,
+        bluetoothHidManager.connectedDeviceAddress,
+        bluetoothHidManager.connectedDeviceName,
+      ) { state, address, name -> Triple(state, address, name) }
+        .distinctUntilChanged()
+        .collect { (hidState, address, name) ->
+          if (hidState == HidConnectionState.CONNECTED && !address.isNullOrBlank()) {
+            val deviceId = BluetoothHidRemoteDriver.savedDeviceIdForAddress(address)
+            val existing =
+              deviceRepository.getDeviceById(deviceId)
+                ?: deviceRepository.observeSavedDevices().first().firstOrNull {
+                  it.protocol == ProtocolType.BLUETOOTH_HID && it.bluetoothAddress == address
+                }
+            val displayName =
+              existing?.name?.takeIf { it.isNotBlank() }
+                ?: name?.takeIf { it.isNotBlank() }
+                ?: address
+            val btDevice =
+              TvDevice(
+                id = existing?.id ?: deviceId,
+                name = displayName,
+                brand = DeviceBrand.ANDROID_BOX,
+                deviceType = DeviceType.ANDROID_TV_BOX,
+                ipAddress = null,
+                port = 0,
+                protocol = ProtocolType.BLUETOOTH_HID,
+                lastConnectedEpochMs = System.currentTimeMillis(),
+                isPaired = true,
+                bluetoothAddress = address,
+                capabilities = BluetoothHidRemoteDriver.CAPABILITIES,
+              )
+            deviceRepository.saveOrUpdateDevice(btDevice)
+
+            val activeConn = sessionRepository.activeConnection.value
+            val activeDev = sessionRepository.activeDevice.value
+            val shouldSyncSession =
+              activeConn is ConnectionState.Disconnected ||
+                activeDev?.id == btDevice.id ||
+                (activeDev?.protocol == ProtocolType.BLUETOOTH_HID && activeConn !is ConnectionState.Connected)
+            if (shouldSyncSession && !sessionRepository.isUserDisconnected.value) {
+              sessionRepository.connect(btDevice)
+            }
+          }
+        }
+    }
+
     // 1. Trigger on startup / Wi-Fi becoming available (including IP/SSID transitions)
     scope.launch {
       networkMonitor.state
         .map { it.isLocalNetworkAvailable to it.localIpv4Address }
         .distinctUntilChanged()
         .collect { (lanUp, _) ->
-          if (!lanUp) {
-            reconnectJob?.cancel()
-            return@collect
-          }
           val state = sessionRepository.activeConnection.value
           if ((state is ConnectionState.Disconnected || state is ConnectionState.Error) &&
             !sessionRepository.isUserDisconnected.value &&
             reconnectJob?.isActive != true
           ) {
-            launchBoundedReconnect(
-              preferredDevice = (state as? ConnectionState.Error)?.device ?: sessionRepository.activeDevice.value
-            )
+            val preferred =
+              (state as? ConnectionState.Error)?.device ?: sessionRepository.activeDevice.value
+            if (lanUp || preferred?.protocol == ProtocolType.BLUETOOTH_HID) {
+              launchBoundedReconnect(preferredDevice = preferred)
+            } else {
+              val fallback = selectReconnectTarget()
+              if (fallback?.protocol == ProtocolType.BLUETOOTH_HID) {
+                launchBoundedReconnect(preferredDevice = fallback)
+              }
+            }
           }
         }
     }
 
-    // 2. Recover cleanly when an active session drops unexpectedly while LAN stays connected
+    // 2. Recover cleanly when an active session drops unexpectedly
     scope.launch {
       sessionRepository.activeConnection.collect { state ->
         val candidate =
           when (state) {
             is ConnectionState.Error ->
-              state.device?.takeIf { !state.isProtocolPending && (it.isPaired || it.protocol == ProtocolType.ADB_NETWORK) }
+              state.device?.takeIf {
+                !state.isProtocolPending &&
+                  (it.isPaired ||
+                    it.protocol == ProtocolType.ADB_NETWORK ||
+                    it.protocol == ProtocolType.BLUETOOTH_HID)
+              }
             ConnectionState.Disconnected ->
-              sessionRepository.activeDevice.value?.takeIf { it.isPaired || it.protocol == ProtocolType.ADB_NETWORK }
+              sessionRepository.activeDevice.value?.takeIf {
+                it.isPaired ||
+                  it.protocol == ProtocolType.ADB_NETWORK ||
+                  it.protocol == ProtocolType.BLUETOOTH_HID
+              }
             else -> null
           }
+        val transportAvailable =
+          (candidate?.protocol == ProtocolType.BLUETOOTH_HID &&
+            !bluetoothHidManager.isUserDisconnected.value) ||
+            (candidate?.protocol != ProtocolType.BLUETOOTH_HID &&
+              networkMonitor.state.value.isLocalNetworkAvailable)
         if (candidate != null &&
           !sessionRepository.isUserDisconnected.value &&
-          networkMonitor.state.value.isLocalNetworkAvailable &&
+          transportAvailable &&
           reconnectJob?.isActive != true
         ) {
           launchBoundedReconnect(preferredDevice = candidate)
@@ -104,16 +176,25 @@ class AutoReconnectCoordinator @Inject constructor(
         if (!settings.autoReconnectEnabled) return@launch
 
         val target = preferredDevice ?: selectReconnectTarget() ?: return@launch
-        if ((!target.isPaired && target.protocol != ProtocolType.ADB_NETWORK) || target.ipAddress.isNullOrBlank()) {
+        val isBt = target.protocol == ProtocolType.BLUETOOTH_HID
+        if (isBt) {
+          if (target.bluetoothAddress.isNullOrBlank()) return@launch
+          if (bluetoothHidManager.isUserDisconnected.value) return@launch
+          if (!bluetoothHidManager.hasConnectPermission() ||
+            !bluetoothHidManager.bluetoothEnabled.value
+          ) {
+            return@launch
+          }
+        } else if ((!target.isPaired && target.protocol != ProtocolType.ADB_NETWORK) ||
+          target.ipAddress.isNullOrBlank()
+        ) {
           return@launch
         }
 
         for (attempt in 1..ReconnectBackoffPolicy.MAX_ATTEMPTS) {
-          if (sessionRepository.isUserDisconnected.value ||
-            !networkMonitor.state.value.isLocalNetworkAvailable
-          ) {
-            return@launch
-          }
+          if (sessionRepository.isUserDisconnected.value) return@launch
+          if (isBt && bluetoothHidManager.isUserDisconnected.value) return@launch
+          if (!isBt && !networkMonitor.state.value.isLocalNetworkAvailable) return@launch
           val current = sessionRepository.activeConnection.value
           if (current is ConnectionState.Connected) return@launch
 
@@ -125,11 +206,8 @@ class AutoReconnectCoordinator @Inject constructor(
             sessionRepository.setReconnecting(target, attempt, ReconnectBackoffPolicy.MAX_ATTEMPTS)
           }
 
-          if (sessionRepository.isUserDisconnected.value ||
-            !networkMonitor.state.value.isLocalNetworkAvailable
-          ) {
-            return@launch
-          }
+          if (sessionRepository.isUserDisconnected.value) return@launch
+          if (!isBt && !networkMonitor.state.value.isLocalNetworkAvailable) return@launch
 
           NexRemoteLogger.d(
             "Reconnect",
@@ -162,13 +240,17 @@ class AutoReconnectCoordinator @Inject constructor(
     val saved = deviceRepository.observeSavedDevices().first()
     return saved
       .filter { device ->
-        !device.ipAddress.isNullOrBlank() &&
-          ((device.isPaired && !device.credentialRefId.isNullOrBlank() &&
-            (device.protocol == ProtocolType.ANDROID_TV_REMOTE_V2 || device.protocol == ProtocolType.SAMSUNG_TIZEN_WS)) ||
-            device.protocol == ProtocolType.ADB_NETWORK ||
-            device.deviceType == DeviceType.ANDROID_TV_BOX ||
-            device.deviceType == DeviceType.WALTON_TV_WITH_BOX ||
-            device.deviceType == DeviceType.SAMSUNG_SMART_TV)
+        if (device.protocol == ProtocolType.BLUETOOTH_HID) {
+          !device.bluetoothAddress.isNullOrBlank()
+        } else {
+          !device.ipAddress.isNullOrBlank() &&
+            ((device.isPaired && !device.credentialRefId.isNullOrBlank() &&
+              (device.protocol == ProtocolType.ANDROID_TV_REMOTE_V2 || device.protocol == ProtocolType.SAMSUNG_TIZEN_WS)) ||
+              device.protocol == ProtocolType.ADB_NETWORK ||
+              device.deviceType == DeviceType.ANDROID_TV_BOX ||
+              device.deviceType == DeviceType.WALTON_TV_WITH_BOX ||
+              device.deviceType == DeviceType.SAMSUNG_SMART_TV)
+        }
       }
       .maxByOrNull { it.lastConnectedEpochMs ?: 0L }
   }

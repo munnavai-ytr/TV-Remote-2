@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import com.example.nexremote.bluetoothhid.BluetoothHidManager
 import com.example.nexremote.core.common.DefaultDispatcherProvider
 import com.example.nexremote.core.hardware.CecHardwareReport
 import com.example.nexremote.core.hardware.DeviceHardwareCapabilities
@@ -264,6 +265,7 @@ class Phase3SamsungAndWaltonRobolectricTest {
         sessionRepository = fakeSessionRepo,
         settingsRepository = fakeSettingsRepo,
         networkMonitor = fakeMonitor,
+        bluetoothHidManager = BluetoothHidManager(context),
         dispatchers = dispatchers,
       )
     coordinator.start()

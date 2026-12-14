@@ -2,6 +2,8 @@ package com.example.nexremote.presentation.screens.home
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.nexremote.bluetoothhid.BluetoothHidManager
+import com.example.nexremote.bluetoothhid.HidConnectionState
 import com.example.nexremote.core.network.LanConnectivityState
 import com.example.nexremote.core.network.LocalNetworkAccessStatus
 import com.example.nexremote.core.network.LocalNetworkPermissionHelper
@@ -52,6 +54,8 @@ data class HomeUiState(
   val nearbyDevices: List<DiscoveredDevice> = emptyList(),
   val savedDevices: List<TvDevice> = emptyList(),
   val localNetworkAccess: LocalNetworkAccessStatus = LocalNetworkAccessStatus.Granted,
+  val btConnectionState: HidConnectionState = HidConnectionState.DISCONNECTED,
+  val btConnectedDeviceName: String? = null,
   val statusMessage: String? = null,
   val isError: Boolean = false,
 )
@@ -71,6 +75,7 @@ class HomeViewModel @Inject constructor(
   private val samsungProbe: SamsungTizenDeviceProbe,
   private val diagnosticProvider: ConnectionDiagnosticProvider,
   private val diagnosticStore: LatestDiagnosticStore,
+  private val bluetoothHidManager: BluetoothHidManager,
 ) : ViewModel() {
   private val localFeedback = MutableStateFlow<Pair<String, Boolean>?>(null)
   private var scanJob: Job? = null
@@ -92,8 +97,18 @@ class HomeViewModel @Inject constructor(
       )
     }
 
+  private val btStatusFlow =
+    combine(
+      bluetoothHidManager.connectionState,
+      bluetoothHidManager.connectedDeviceName,
+    ) { state, name -> state to name }
+
   val uiState: StateFlow<HomeUiState> =
-    combine(baseFlow, localFeedback, permissionHelper.accessStatus) { base, feedback, access ->
+    combine(baseFlow, localFeedback, permissionHelper.accessStatus, btStatusFlow) {
+        base,
+        feedback,
+        access,
+        (btState, btName) ->
         val connMsg =
           when (val c = base.connectionState) {
             is ConnectionState.Error -> c.message to true
@@ -106,6 +121,8 @@ class HomeViewModel @Inject constructor(
         val activeMsg = feedback ?: connMsg
         base.copy(
           localNetworkAccess = access,
+          btConnectionState = btState,
+          btConnectedDeviceName = btName,
           statusMessage = activeMsg?.first,
           isError = activeMsg?.second ?: false,
         )
@@ -355,6 +372,17 @@ class HomeViewModel @Inject constructor(
         else -> Unit
       }
     }
+  }
+
+  fun openBluetoothDeviceRemote(device: TvDevice, onNavigateToRemote: () -> Unit) {
+    val active = sessionRepository.activeConnection.value as? ConnectionState.Connected
+    if (active?.device?.id != device.id) {
+      viewModelScope.launch {
+        localFeedback.value = null
+        connectToDeviceUseCase(device)
+      }
+    }
+    onNavigateToRemote()
   }
 
   fun saveDiscoveredDevice(discovered: DiscoveredDevice): TvDevice {

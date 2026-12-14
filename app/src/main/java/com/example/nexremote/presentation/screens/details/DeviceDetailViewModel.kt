@@ -70,7 +70,12 @@ class DeviceDetailViewModel @Inject constructor(
     viewModelScope.launch {
       val saved = deviceRepository.getDeviceById(args.deviceId)
       val discovered = diagnosticStore.getDiscoveredDevice(args.deviceId)
-      val host = saved?.ipAddress ?: discovered?.hostAddress ?: args.hostAddress.orEmpty()
+      val isBtHid = saved?.protocol == ProtocolType.BLUETOOTH_HID
+      val host =
+        saved?.ipAddress
+          ?: saved?.bluetoothAddress
+          ?: discovered?.hostAddress
+          ?: args.hostAddress.orEmpty()
       val cachedMatrix =
         diagnosticStore.getMatrixForDevice(args.deviceId)
           ?: capabilityProvider.buildCompatibilityMatrix(
@@ -79,7 +84,7 @@ class DeviceDetailViewModel @Inject constructor(
             detection = null,
             isPaired = saved?.isPaired == true,
           )
-      val cachedReport = diagnosticStore.getReportForHost(host)
+      val cachedReport = if (isBtHid) null else diagnosticStore.getReportForHost(host)
 
       _uiState.value =
         DeviceDetailUiState(
@@ -88,25 +93,28 @@ class DeviceDetailViewModel @Inject constructor(
           hostAddress = host,
           manufacturer = discovered?.manufacturer,
           model = discovered?.model,
-          osLabel = discovered?.osLabel,
+          osLabel = discovered?.osLabel ?: if (isBtHid) "Bluetooth HID" else null,
           discoveryMethods =
             discovered?.discoveryMethods?.map { it.label }.orEmpty().ifEmpty {
-              if (saved != null) listOf("Saved Device") else listOf("Manual Target")
+              if (isBtHid) listOf("Bluetooth HID")
+              else if (saved != null) listOf("Saved Device")
+              else listOf("Manual Target")
             },
           testedEndpoints = cachedReport?.endpointProbes ?: discovered?.testedEndpoints.orEmpty(),
           matrix = cachedMatrix,
           latestDiagnostic = cachedReport,
           savedDevice = saved,
           discoveredDevice = discovered,
-          isChecking = host.isNotBlank(),
+          isChecking = !isBtHid && host.isNotBlank(),
           canPairOrConnect =
             saved?.isPaired == true ||
               saved?.protocol == ProtocolType.ADB_NETWORK ||
+              isBtHid ||
               discovered?.protocolHint == ProtocolType.ADB_NETWORK ||
               discovered != null,
         )
 
-      if (host.isNotBlank()) {
+      if (!isBtHid && host.isNotBlank()) {
         runCompatibilityCheck()
       }
     }

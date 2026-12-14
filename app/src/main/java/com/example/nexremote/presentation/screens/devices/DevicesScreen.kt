@@ -129,7 +129,9 @@ fun DevicesScreen(
               if (isConnected) viewModel.disconnect() else viewModel.reconnect(device)
             },
             onPairClick = {
-              if (device.protocol == ProtocolType.ADB_NETWORK) {
+              if (device.protocol == ProtocolType.ADB_NETWORK ||
+                device.protocol == ProtocolType.BLUETOOTH_HID
+              ) {
                 viewModel.connectDirectDevice(device, onNavigateToRemote)
               } else {
                 onPairDevice(device)
@@ -138,6 +140,12 @@ fun DevicesScreen(
             onDetailsClick = { onInspectDevice(device) },
             onRenameClick = { renameTarget = device },
             onForgetClick = { forgetTarget = device },
+            onCardClick =
+              if (device.protocol == ProtocolType.BLUETOOTH_HID) {
+                { viewModel.openBluetoothDeviceRemote(device, onNavigateToRemote) }
+              } else {
+                null
+              },
           )
         }
       }

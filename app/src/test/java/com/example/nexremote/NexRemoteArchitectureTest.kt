@@ -21,9 +21,11 @@ import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.domain.model.WaltonCompositeGroup
 import com.example.nexremote.domain.repository.CredentialRepository
 import com.example.nexremote.domain.repository.DeviceRepository
+import com.example.nexremote.bluetoothhid.BluetoothHidManager
 import com.example.nexremote.drivers.AndroidTvBoxDriver
 import com.example.nexremote.drivers.AndroidTvRemoteDriver
 import com.example.nexremote.drivers.AdbNetworkRemoteDriver
+import com.example.nexremote.drivers.BluetoothHidRemoteDriver
 import com.example.nexremote.drivers.GoogleTvCompatibilityAdapter
 import com.example.nexremote.drivers.SamsungTizenRemoteDriver
 import com.example.nexremote.drivers.TvDriverRegistryImpl
@@ -99,6 +101,23 @@ class NexRemoteArchitectureTest {
     assertEquals("cred_tv_1", roundTrip.credentialRefId)
     assertEquals(DeviceType.WALTON_TV_WITH_BOX, roundTrip.deviceType)
     assertEquals(ProtocolType.WALTON_COMPOSITE, roundTrip.protocol)
+
+    val btDevice =
+      TvDevice(
+        id = "bt_1",
+        name = "Living Room Box",
+        brand = DeviceBrand.ANDROID_BOX,
+        deviceType = DeviceType.ANDROID_TV_BOX,
+        ipAddress = null,
+        port = 0,
+        protocol = ProtocolType.BLUETOOTH_HID,
+        lastConnectedEpochMs = 456789L,
+        isPaired = true,
+        bluetoothAddress = "AA:BB:CC:DD:EE:FF",
+      )
+    val btRoundTrip = btDevice.toEntity().toDomain()
+    assertEquals(ProtocolType.BLUETOOTH_HID, btRoundTrip.protocol)
+    assertEquals("AA:BB:CC:DD:EE:FF", btRoundTrip.bluetoothAddress)
   }
 
   @Test
@@ -194,7 +213,8 @@ class NexRemoteArchitectureTest {
       }
     val walton = WaltonSetupDriver(DefaultAndroidBoxAdapter(box), cec, ir, box)
     val adbDriver = AdbNetworkRemoteDriver(context)
-    val registry = TvDriverRegistryImpl(androidTv, samsung, box, walton, adbDriver)
+    val btDriver = BluetoothHidRemoteDriver(BluetoothHidManager(context))
+    val registry = TvDriverRegistryImpl(androidTv, samsung, box, walton, adbDriver, btDriver)
 
     assertEquals(ProtocolType.ANDROID_TV_REMOTE_V2, registry.defaultProtocolFor(DeviceType.GOOGLE_TV))
     assertEquals(ProtocolType.SAMSUNG_TIZEN_WS, registry.defaultProtocolFor(DeviceType.SAMSUNG_SMART_TV))
@@ -205,6 +225,7 @@ class NexRemoteArchitectureTest {
     assertTrue(registry.driverForProtocol(ProtocolType.ANDROID_BOX_BRIDGE) === box)
     assertTrue(registry.driverForProtocol(ProtocolType.ANDROID_TV_REMOTE_V2) === androidTv)
     assertTrue(registry.driverForProtocol(ProtocolType.ADB_NETWORK) === adbDriver)
+    assertTrue(registry.driverForProtocol(ProtocolType.BLUETOOTH_HID) === btDriver)
   }
 
   private class NoOpDeviceRepository : DeviceRepository {

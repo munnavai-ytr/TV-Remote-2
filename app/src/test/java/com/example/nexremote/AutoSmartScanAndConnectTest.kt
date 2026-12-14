@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import com.example.nexremote.bluetoothhid.BluetoothHidManager
 import com.example.nexremote.core.common.DefaultDispatcherProvider
 import com.example.nexremote.core.discovery.CompositeLocalDiscoveryService
 import com.example.nexremote.core.discovery.DefaultDeviceIdentifier
@@ -440,7 +441,15 @@ class AutoSmartScanAndConnectTest {
     monitor.refresh()
     assertTrue(monitor.state.value.isLocalNetworkAvailable)
 
-    val coordinator = AutoReconnectCoordinator(deviceRepo, fakeSessionRepo, settingsRepo, monitor, dispatchers)
+    val coordinator =
+      AutoReconnectCoordinator(
+        deviceRepo,
+        fakeSessionRepo,
+        settingsRepo,
+        monitor,
+        BluetoothHidManager(context),
+        dispatchers,
+      )
     coordinator.start()
 
     var waited = 0

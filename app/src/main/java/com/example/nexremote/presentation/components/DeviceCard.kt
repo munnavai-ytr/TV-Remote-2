@@ -1,6 +1,7 @@
 package com.example.nexremote.presentation.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -54,6 +55,7 @@ fun DeviceCard(
   onDetailsClick: (() -> Unit)? = null,
   onRenameClick: (() -> Unit)? = null,
   onForgetClick: (() -> Unit)? = null,
+  onCardClick: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   var menuExpanded by remember { mutableStateOf(false) }
@@ -63,9 +65,15 @@ fun DeviceCard(
   val containerColor =
     if (isConnected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
     else MaterialTheme.colorScheme.surface
+  val isDirectProtocol =
+    device.protocol == ProtocolType.ADB_NETWORK || device.protocol == ProtocolType.BLUETOOTH_HID
 
   Surface(
-    modifier = modifier.fillMaxWidth().testTag("device_card_${device.id}"),
+    modifier =
+      modifier
+        .fillMaxWidth()
+        .let { m -> if (onCardClick != null) m.clickable(onClick = onCardClick) else m }
+        .testTag("device_card_${device.id}"),
     shape = MaterialTheme.shapes.medium,
     color = containerColor,
     border = BorderStroke(1.dp, borderColor),
@@ -131,7 +139,7 @@ fun DeviceCard(
             )
           }
           DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-            if (device.protocol != ProtocolType.ADB_NETWORK) {
+            if (!isDirectProtocol) {
               DropdownMenuItem(
                 text = { Text("Pair / Authenticate") },
                 onClick = {
@@ -183,10 +191,11 @@ fun DeviceCard(
         Column(modifier = Modifier.weight(1f)) {
           Text(
             text =
-              if (!device.ipAddress.isNullOrBlank()) {
-                "${device.ipAddress}:${device.port}"
-              } else {
-                "No IP assigned"
+              when {
+                device.protocol == ProtocolType.BLUETOOTH_HID ->
+                  device.bluetoothAddress?.takeIf { it.isNotBlank() } ?: "Bluetooth HID"
+                !device.ipAddress.isNullOrBlank() -> "${device.ipAddress}:${device.port}"
+                else -> "No IP assigned"
               },
             style = NexMonoTextStyle,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -196,14 +205,12 @@ fun DeviceCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
-            val isAdbDevice = device.protocol == ProtocolType.ADB_NETWORK
-            val isReadyToConnect = device.isPaired || isConnected || isAdbDevice
             Surface(
               shape = CircleShape,
               color =
                 when {
                   isConnected -> EmeraldOnline
-                  device.isPaired || isAdbDevice -> MaterialTheme.colorScheme.primary
+                  device.isPaired || isDirectProtocol -> MaterialTheme.colorScheme.primary
                   else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
               modifier = Modifier.size(7.dp),
@@ -213,7 +220,8 @@ fun DeviceCard(
               text =
                 when {
                   isConnected -> "Connected"
-                  isAdbDevice -> "ADB Wi-Fi · Ready"
+                  device.protocol == ProtocolType.ADB_NETWORK -> "ADB Wi-Fi · Ready"
+                  device.protocol == ProtocolType.BLUETOOTH_HID -> "Bluetooth HID · Ready"
                   device.isPaired -> "Paired · Ready"
                   else -> "Disconnected · Needs Pairing"
                 },
@@ -225,7 +233,7 @@ fun DeviceCard(
           }
         }
 
-        if (device.isPaired || isConnected || device.protocol == ProtocolType.ADB_NETWORK) {
+        if (device.isPaired || isConnected || isDirectProtocol) {
           FilledTonalButton(
             onClick = onPrimaryAction,
             modifier = Modifier.testTag("device_connect_button_${device.id}"),

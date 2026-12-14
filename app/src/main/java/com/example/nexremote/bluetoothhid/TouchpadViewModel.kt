@@ -32,6 +32,7 @@ data class TouchpadUiState(
   val permissionDenied: Boolean = false,
   val inputMode: TouchpadInputMode = TouchpadInputMode.TOUCHPAD,
   val showConnectSheet: Boolean = false,
+  val showMoreSheet: Boolean = false,
   val errorMessage: String? = null,
 )
 
@@ -45,6 +46,16 @@ object TouchpadPointerMath {
     val smooth = t * t * (3f - 2f * t)
     return 1.0f + 2.0f * smooth
   }
+
+  /**
+   * Smooth scroll speed gain curve starting at 1.0x for slow drags
+   * and rising smoothly to 4.0x for fast swipes.
+   */
+  fun computeScrollGain(speedDpPerSec: Float): Float {
+    val t = ((abs(speedDpPerSec) - 80f) / 1120f).coerceIn(0f, 1f)
+    val smooth = t * t * (3f - 2f * t)
+    return 1.0f + 3.0f * smooth
+  }
 }
 
 @HiltViewModel
@@ -57,6 +68,7 @@ class TouchpadViewModel @Inject constructor(
     val permissionDenied: Boolean = false,
     val inputMode: TouchpadInputMode = TouchpadInputMode.TOUCHPAD,
     val showConnectSheet: Boolean = false,
+    val showMoreSheet: Boolean = false,
   )
 
   private val localUiState =
@@ -101,6 +113,7 @@ class TouchpadViewModel @Inject constructor(
         permissionDenied = local.permissionDenied,
         inputMode = local.inputMode,
         showConnectSheet = local.showConnectSheet,
+        showMoreSheet = local.showMoreSheet,
         errorMessage = env.errorMessage,
       )
     }.stateIn(
@@ -152,8 +165,9 @@ class TouchpadViewModel @Inject constructor(
       localUiState.value.copy(
         inputMode = TouchpadInputMode.TOUCHPAD,
         showConnectSheet = false,
+        showMoreSheet = false,
       )
-    hidManager.stopSession()
+    hidManager.releaseAllMouseButtons()
   }
 
   fun toggleInputMode() {
@@ -176,6 +190,14 @@ class TouchpadViewModel @Inject constructor(
     localUiState.value = localUiState.value.copy(showConnectSheet = false)
   }
 
+  fun openMoreSheet() {
+    localUiState.value = localUiState.value.copy(showMoreSheet = true)
+  }
+
+  fun dismissMoreSheet() {
+    localUiState.value = localUiState.value.copy(showMoreSheet = false)
+  }
+
   fun connectToBondedDevice(address: String) {
     hidManager.connectToDevice(address)
   }
@@ -192,8 +214,8 @@ class TouchpadViewModel @Inject constructor(
     hidManager.sendMouseMove(dx, dy)
   }
 
-  fun onMouseScroll(wheelDelta: Int) {
-    hidManager.sendMouseScroll(wheelDelta)
+  fun onMouseScroll(wheelDelta: Int, panDelta: Int = 0) {
+    hidManager.sendMouseScroll(wheelDelta, panDelta)
   }
 
   fun onLeftButtonDown(down: Boolean) {
@@ -220,6 +242,26 @@ class TouchpadViewModel @Inject constructor(
     hidManager.sendKeyPress(HidKeyMap.MOD_NONE, HidKeyMap.KEY_BACKSPACE)
   }
 
+  fun onConsumerKey(usageId: Int) {
+    hidManager.sendConsumerKey(usageId)
+  }
+
+  fun onKeyPress(keyCode: Byte) {
+    hidManager.sendKeyPress(HidKeyMap.MOD_NONE, keyCode)
+  }
+
+  fun onDpadKeyDown(keyCode: Byte) {
+    hidManager.sendKeyDown(HidKeyMap.MOD_NONE, keyCode)
+  }
+
+  fun onDpadKeyUp() {
+    hidManager.sendKeyRelease()
+  }
+
+  fun onPowerButton() {
+    hidManager.sendPowerDown()
+  }
+
   fun onSoftKeyboardTextChanged(newText: String) {
     val diff = HidKeyMap.diffSentinelInput(newText)
     repeat(diff.backspaceCount) {
@@ -239,7 +281,7 @@ class TouchpadViewModel @Inject constructor(
 
   override fun onCleared() {
     super.onCleared()
-    hidManager.stopSession()
+    hidManager.releaseAllMouseButtons()
   }
 
   private data class HidCoreSnapshot(

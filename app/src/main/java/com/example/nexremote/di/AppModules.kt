@@ -48,6 +48,7 @@ object DatabaseModule {
   @Singleton
   fun provideNexRemoteDatabase(@ApplicationContext context: Context): NexRemoteDatabase =
     Room.databaseBuilder(context, NexRemoteDatabase::class.java, "nexremote.db")
+      .addMigrations(NexRemoteDatabase.MIGRATION_1_2)
       .fallbackToDestructiveMigration(dropAllTables = false)
       .build()
 

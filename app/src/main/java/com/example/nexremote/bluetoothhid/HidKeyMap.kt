@@ -27,6 +27,10 @@ object HidKeyMap {
   const val KEY_BACKSPACE: Byte = 0x2A
   const val KEY_TAB: Byte = 0x2B
   const val KEY_SPACE: Byte = 0x2C
+  const val KEY_RIGHT_ARROW: Byte = 0x4F
+  const val KEY_LEFT_ARROW: Byte = 0x50
+  const val KEY_DOWN_ARROW: Byte = 0x51
+  const val KEY_UP_ARROW: Byte = 0x52
 
   val SENTINEL_BUFFER: String = " ".repeat(20)
 
