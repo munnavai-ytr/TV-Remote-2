@@ -49,6 +49,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.nexremote.core.network.LocalNetworkAccessStatus
 import com.example.nexremote.domain.model.CompatibilityStatus
 import com.example.nexremote.domain.model.ConnectionState
+import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.domain.repository.DiscoveryStatus
 import com.example.nexremote.presentation.components.ConnectionStatusPill
@@ -72,6 +73,10 @@ fun HomeScreen(
   onNavigateToDeviceDetails: () -> Unit,
   onInspectDiscoveredDevice: (com.example.nexremote.domain.model.DiscoveredDevice) -> Unit = {},
   onOpenDiagnostics: (host: String?, name: String?) -> Unit = { _, _ -> },
+  onNavigateToRemote: () -> Unit = {},
+  onOpenDiagnosticsWithProtocol: (host: String?, name: String?, protocol: ProtocolType?) -> Unit = { h, n, _ ->
+    onOpenDiagnostics(h, n)
+  },
   modifier: Modifier = Modifier,
   viewModel: HomeViewModel = hiltViewModel(),
 ) {
@@ -339,9 +344,16 @@ fun HomeScreen(
                   style = MaterialTheme.typography.titleMedium,
                   color = MaterialTheme.colorScheme.onSurface,
                 )
+                val protoTag =
+                  discovered.detectedProtocols.joinToString(" · ").takeIf { it.isNotBlank() }
                 Text(
                   text =
-                    "${discovered.inferredBrand.displayName} · ${discovered.inferredDeviceType.shortLabel}",
+                    listOfNotNull(
+                        discovered.inferredBrand.displayName,
+                        discovered.inferredDeviceType.shortLabel,
+                        protoTag,
+                      )
+                      .joinToString(" · "),
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -356,20 +368,30 @@ fun HomeScreen(
                   color =
                     when (discovered.compatibilityStatus) {
                       CompatibilityStatus.COMPATIBLE_ANDROID_TV_V2,
-                      CompatibilityStatus.COMPATIBLE_SAMSUNG_TIZEN -> EmeraldOnline
-                      CompatibilityStatus.UNSUPPORTED -> MaterialTheme.colorScheme.error
+                      CompatibilityStatus.COMPATIBLE_SAMSUNG_TIZEN,
+                      CompatibilityStatus.COMPATIBLE_ADB_WIFI,
+                      CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED -> EmeraldOnline
+                      CompatibilityStatus.UNSUPPORTED,
+                      CompatibilityStatus.DEVICE_UNREACHABLE,
+                      CompatibilityStatus.PERMISSION_REQUIRED -> MaterialTheme.colorScheme.error
                       else -> AmberSignal
                     },
                 )
               }
+              val isAdbDiscovered =
+                discovered.protocolHint == ProtocolType.ADB_NETWORK ||
+                  discovered.compatibilityStatus == CompatibilityStatus.COMPATIBLE_ADB_WIFI
               FilledTonalButton(
                 onClick = {
-                  val saved = viewModel.saveDiscoveredDevice(discovered)
-                  onNavigateToPairing(saved)
+                  viewModel.connectDiscoveredDevice(
+                    discovered = discovered,
+                    onNavigateToPairing = onNavigateToPairing,
+                    onNavigateToRemote = onNavigateToRemote,
+                  )
                 },
                 modifier = Modifier.testTag("pair_discovered_${discovered.id}"),
               ) {
-                Text("Pair")
+                Text(if (isAdbDiscovered) "Connect" else "Pair")
               }
             }
           }
@@ -467,9 +489,32 @@ fun HomeScreen(
         showManualDialog = false
         onOpenDiagnostics(host, name)
       },
+      onOpenDiagnosticsWithMode = { host, name, protocol, _ ->
+        showManualDialog = false
+        onOpenDiagnosticsWithProtocol(host, name, protocol)
+      },
       onConfirm = { name, host, port, brand, type ->
         showManualDialog = false
-        viewModel.saveManualDevice(name, host, port, brand, type)
+        viewModel.saveManualDevice(
+          name = name,
+          host = host,
+          port = port,
+          brand = brand,
+          type = type,
+          onConnected = onNavigateToRemote,
+        )
+      },
+      onConfirmOutcome = { ok ->
+        showManualDialog = false
+        viewModel.saveManualDevice(
+          name = ok.resolvedName,
+          host = ok.resolvedHost,
+          port = ok.resolvedPort,
+          brand = ok.resolvedBrand,
+          type = ok.resolvedType,
+          protocolOverride = ok.resolvedProtocol,
+          onConnected = onNavigateToRemote,
+        )
       },
     )
   }

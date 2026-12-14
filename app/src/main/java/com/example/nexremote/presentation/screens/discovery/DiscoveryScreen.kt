@@ -67,6 +67,7 @@ import com.example.nexremote.domain.model.CompatibilityStatus
 import com.example.nexremote.domain.model.DiscoveredDevice
 import com.example.nexremote.domain.model.DiscoveryScanFilter
 import com.example.nexremote.domain.model.DiscoveryScanStage
+import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.domain.repository.DiscoveryStatus
 import com.example.nexremote.presentation.components.EmptyStatePanel
@@ -91,6 +92,10 @@ fun DiscoveryScreen(
   onSelectForPairing: (TvDevice) -> Unit,
   onInspectDevice: (DiscoveredDevice) -> Unit = {},
   onOpenDiagnostics: (host: String?, name: String?) -> Unit = { _, _ -> },
+  onNavigateToRemote: () -> Unit = {},
+  onOpenDiagnosticsWithProtocol: (host: String?, name: String?, protocol: ProtocolType?) -> Unit = { h, n, _ ->
+    onOpenDiagnostics(h, n)
+  },
   modifier: Modifier = Modifier,
   viewModel: DiscoveryViewModel = hiltViewModel(),
 ) {
@@ -422,6 +427,18 @@ fun DiscoveryScreen(
         }
       }
 
+      if (!state.connectionFeedback.isNullOrBlank()) {
+        item {
+          ErrorStateBanner(
+            message = state.connectionFeedback!!,
+            isWarning = false,
+            actionLabel = "Dismiss",
+            onAction = { viewModel.clearConnectionFeedback() },
+            modifier = Modifier.testTag("discovery_connection_error_banner"),
+          )
+        }
+      }
+
       if (state.foundDevices.isEmpty() && !isScanning) {
         item {
           EmptyStatePanel(
@@ -453,10 +470,19 @@ fun DiscoveryScreen(
             discovered = discovered,
             onInspectClick = { onInspectDevice(discovered) },
             onPairClick = {
-              val saved = viewModel.toTvDeviceAndSave(discovered)
-              onSelectForPairing(saved)
+              viewModel.connectDiscoveredDevice(
+                discovered = discovered,
+                onNavigateToPairing = onSelectForPairing,
+                onNavigateToRemote = onNavigateToRemote,
+              )
             },
-            onDiagnoseClick = { onOpenDiagnostics(discovered.hostAddress, discovered.name) },
+            onDiagnoseClick = {
+              onOpenDiagnosticsWithProtocol(
+                discovered.hostAddress,
+                discovered.name,
+                discovered.protocolHint,
+              )
+            },
           )
         }
       }
@@ -477,10 +503,40 @@ fun DiscoveryScreen(
         showManualDialog = false
         onOpenDiagnostics(host, name)
       },
+      onOpenDiagnosticsWithMode = { host, name, protocol, _ ->
+        showManualDialog = false
+        onOpenDiagnosticsWithProtocol(host, name, protocol)
+      },
       onConfirm = { name, host, port, brand, type ->
         showManualDialog = false
-        val device = viewModel.createManualDeviceAndSave(name, host, port, brand, type)
-        onSelectForPairing(device)
+        val device =
+          viewModel.createManualDeviceAndSave(
+            name = name,
+            host = host,
+            port = port,
+            brand = brand,
+            type = type,
+            onAdbConnected = onNavigateToRemote,
+          )
+        if (device.protocol != ProtocolType.ADB_NETWORK) {
+          onSelectForPairing(device)
+        }
+      },
+      onConfirmOutcome = { ok ->
+        showManualDialog = false
+        val device =
+          viewModel.createManualDeviceAndSave(
+            name = ok.resolvedName,
+            host = ok.resolvedHost,
+            port = ok.resolvedPort,
+            brand = ok.resolvedBrand,
+            type = ok.resolvedType,
+            protocolOverride = ok.resolvedProtocol,
+            onAdbConnected = onNavigateToRemote,
+          )
+        if (device.protocol != ProtocolType.ADB_NETWORK) {
+          onSelectForPairing(device)
+        }
       },
     )
   }
@@ -498,6 +554,7 @@ private fun DiscoveredDeviceDetailCard(
     when (discovered.compatibilityStatus) {
       CompatibilityStatus.COMPATIBLE_ANDROID_TV_V2,
       CompatibilityStatus.COMPATIBLE_SAMSUNG_TIZEN,
+      CompatibilityStatus.COMPATIBLE_ADB_WIFI,
       CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED -> EmeraldOnline
       CompatibilityStatus.PARTIALLY_COMPATIBLE,
       CompatibilityStatus.NEEDS_PROTOCOL_VERIFICATION,
@@ -511,6 +568,7 @@ private fun DiscoveredDeviceDetailCard(
   val isPairReady =
     discovered.compatibilityStatus == CompatibilityStatus.COMPATIBLE_ANDROID_TV_V2 ||
       discovered.compatibilityStatus == CompatibilityStatus.COMPATIBLE_SAMSUNG_TIZEN ||
+      discovered.compatibilityStatus == CompatibilityStatus.COMPATIBLE_ADB_WIFI ||
       discovered.compatibilityStatus == CompatibilityStatus.COMPATIBLE_PAIRING_REQUIRED ||
       discovered.compatibilityStatus == CompatibilityStatus.NEEDS_PROTOCOL_VERIFICATION
 
@@ -567,7 +625,7 @@ private fun DiscoveredDeviceDetailCard(
           DiscoveryBadgeChip(label = method.label)
         }
         DiscoveryBadgeChip(label = discovered.inferredDeviceType.shortLabel)
-        discovered.detectedProtocols.take(2).forEach { proto ->
+        discovered.detectedProtocols.take(3).forEach { proto ->
           DiscoveryBadgeChip(label = proto)
         }
       }
@@ -598,11 +656,14 @@ private fun DiscoveredDeviceDetailCard(
           Text("Details")
         }
         if (isPairReady) {
+          val isAdbReady =
+            discovered.protocolHint == ProtocolType.ADB_NETWORK ||
+              discovered.compatibilityStatus == CompatibilityStatus.COMPATIBLE_ADB_WIFI
           FilledTonalButton(
             onClick = onPairClick,
             modifier = Modifier.weight(1f).testTag("discovered_pair_${discovered.id}"),
           ) {
-            Text("Pair")
+            Text(if (isAdbReady) "Connect" else "Pair")
           }
         } else {
           OutlinedButton(
