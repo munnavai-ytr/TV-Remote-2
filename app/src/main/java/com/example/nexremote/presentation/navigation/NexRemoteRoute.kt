@@ -1,5 +1,6 @@
 package com.example.nexremote.presentation.navigation
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 sealed interface NexRemoteRoute {
@@ -41,4 +42,8 @@ sealed interface NexRemoteRoute {
   @Serializable data object Touchpad : NexRemoteRoute
 
   @Serializable data object Keyboard : NexRemoteRoute
+
+  @Serializable
+  @SerialName("bluetooth_touchpad")
+  data object BluetoothTouchpad : NexRemoteRoute
 }

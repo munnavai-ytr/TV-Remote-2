@@ -49,6 +49,7 @@ import com.example.nexremote.presentation.screens.keyboard.KeyboardScreen
 import com.example.nexremote.presentation.screens.pairing.PairingScreen
 import com.example.nexremote.presentation.screens.remote.RemoteScreen
 import com.example.nexremote.presentation.screens.settings.SettingsScreen
+import com.example.nexremote.bluetoothhid.TouchpadScreen as BluetoothTouchpadScreen
 import com.example.nexremote.presentation.screens.touchpad.TouchpadScreen
 
 private data class TopLevelTab(
@@ -234,6 +235,7 @@ fun NexRemoteRootScaffold(
               onOpenDiagnosticsWithProtocol = { host, name, protocol ->
                 navigateToDiagnostics(host = host, name = name, protocol = protocol)
               },
+              onNavigateToBluetoothTouchpad = { navController.navigate(NexRemoteRoute.BluetoothTouchpad) },
             )
           }
 
@@ -326,6 +328,10 @@ fun NexRemoteRootScaffold(
 
           composable<NexRemoteRoute.Keyboard> {
             KeyboardScreen(onBackClick = { navController.popBackStack() })
+          }
+
+          composable<NexRemoteRoute.BluetoothTouchpad> {
+            BluetoothTouchpadScreen(onBackClick = { navController.popBackStack() })
           }
         }
       }

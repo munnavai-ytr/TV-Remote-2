@@ -16,4 +16,5 @@
     <string name="status_disconnected">No TV Connected</string>
     <string name="status_scanning">Scanning Local Network</string>
     <string name="status_offline_lan">Wi-Fi / LAN Unavailable</string>
+    <string name="action_bluetooth_touchpad">Bluetooth Touchpad</string>
 </resources>

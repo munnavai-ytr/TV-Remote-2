@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.SettingsEthernet
@@ -77,6 +78,7 @@ fun HomeScreen(
   onOpenDiagnosticsWithProtocol: (host: String?, name: String?, protocol: ProtocolType?) -> Unit = { h, n, _ ->
     onOpenDiagnostics(h, n)
   },
+  onNavigateToBluetoothTouchpad: () -> Unit = {},
   modifier: Modifier = Modifier,
   viewModel: HomeViewModel = hiltViewModel(),
 ) {
@@ -225,6 +227,22 @@ fun HomeScreen(
               Spacer(modifier = Modifier.width(6.dp))
               Text("Manual IP")
             }
+          }
+
+          Spacer(modifier = Modifier.height(NexSpacing.sm))
+
+          OutlinedButton(
+            onClick = onNavigateToBluetoothTouchpad,
+            border = BorderStroke(1.dp, HairlineBorder),
+            modifier = Modifier.fillMaxWidth().testTag("home_bluetooth_touchpad_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Bluetooth,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(NexSpacing.sm))
+            Text("Bluetooth Touchpad")
           }
         }
       }
