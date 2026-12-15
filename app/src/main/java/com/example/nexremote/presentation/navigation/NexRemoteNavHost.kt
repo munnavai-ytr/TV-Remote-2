@@ -26,6 +26,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -40,6 +41,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.TvDevice
+import com.example.nexremote.presentation.guide.LocalGuideController
+import com.example.nexremote.presentation.guide.guideTarget
 import com.example.nexremote.presentation.screens.details.DeviceDetailScreen
 import com.example.nexremote.presentation.screens.devices.DevicesScreen
 import com.example.nexremote.presentation.screens.diagnostics.DeveloperDiagnosticsScreen
@@ -182,7 +185,7 @@ fun NexRemoteRootScaffold(
                     unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                   ),
-                modifier = Modifier.testTag(tab.testTag),
+                modifier = Modifier.guideTarget(tab.testTag).testTag(tab.testTag),
               )
             }
           }
@@ -207,7 +210,7 @@ fun NexRemoteRootScaffold(
                   )
                 },
                 label = { Text(tab.label) },
-                modifier = Modifier.testTag(tab.testTag),
+                modifier = Modifier.guideTarget(tab.testTag).testTag(tab.testTag),
               )
             }
           }
@@ -219,6 +222,10 @@ fun NexRemoteRootScaffold(
           modifier = Modifier.weight(1f).fillMaxHeight(),
         ) {
           composable<NexRemoteRoute.Home> {
+            val guideController = LocalGuideController.current
+            LaunchedEffect(guideController) {
+              guideController?.startIfFirstRun()
+            }
             HomeScreen(
               onNavigateToDiscovery = { navController.navigate(NexRemoteRoute.Discovery) },
               onNavigateToPairing = { device -> navigateToPairing(device) },
@@ -342,7 +349,14 @@ fun NexRemoteRootScaffold(
           }
 
           composable<NexRemoteRoute.Tutorial> {
-            TutorialScreen(onBackClick = { navController.popBackStack() })
+            val guideController = LocalGuideController.current
+            TutorialScreen(
+              onBackClick = { navController.popBackStack() },
+              onReplayGuideClick = {
+                guideController?.replayTour()
+                navigateTopLevel(NexRemoteRoute.Home)
+              },
+            )
           }
         }
       }

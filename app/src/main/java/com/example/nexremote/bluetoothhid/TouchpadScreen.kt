@@ -125,6 +125,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.nexremote.presentation.guide.GuideTargets
+import com.example.nexremote.presentation.guide.guideTarget
 import com.example.nexremote.presentation.theme.AmberSignal
 import com.example.nexremote.presentation.theme.CoralDanger
 import com.example.nexremote.presentation.theme.EmeraldOnline
@@ -1073,6 +1075,7 @@ fun TouchpadScreen(
                       viewModel.onReleasePinchCtrlNow()
                     }
                   }
+                  .guideTarget(GuideTargets.TOUCHPAD_SURFACE)
                   .testTag("bt_touchpad_surface"),
             )
 
@@ -1163,6 +1166,7 @@ fun TouchpadScreen(
                       }
                     }
                   }
+                  .guideTarget(GuideTargets.TOUCHPAD_SCROLL_STRIP)
                   .testTag("bt_touchpad_scroll_strip"),
             ) {
               Column(
@@ -1220,6 +1224,7 @@ fun TouchpadScreen(
                 .minimumInteractiveComponentSize()
                 .clip(RoundedCornerShape(999.dp))
                 .clickable { viewModel.openConnectSheet() }
+                .guideTarget(GuideTargets.TOUCHPAD_STATUS_PILL)
                 .testTag("bt_touchpad_status_pill"),
           ) {
             Row(
@@ -1249,6 +1254,7 @@ fun TouchpadScreen(
             modifier =
               Modifier
                 .minimumInteractiveComponentSize()
+                .guideTarget(GuideTargets.TOUCHPAD_TUTORIAL_ICON)
                 .testTag("bt_touchpad_tutorial_button"),
           ) {
             Surface(
@@ -1298,49 +1304,49 @@ fun TouchpadScreen(
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
                 contentDescription = "Back",
                 testTag = "bt_dock_back",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).guideTarget(GuideTargets.TOUCHPAD_DOCK_BACK),
                 onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_BACK) },
               )
               DockQuickButton(
                 icon = Icons.Rounded.Home,
                 contentDescription = "Home/Exit",
                 testTag = "bt_dock_home",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).guideTarget(GuideTargets.TOUCHPAD_DOCK_HOME),
                 onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_HOME) },
               )
               DockRepeatButton(
                 icon = Icons.AutoMirrored.Rounded.VolumeDown,
                 contentDescription = "Volume -",
                 testTag = "bt_dock_vol_down",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).guideTarget(GuideTargets.TOUCHPAD_DOCK_VOL_DOWN),
                 onStep = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_VOLUME_DOWN) },
               )
               DockRepeatButton(
                 icon = Icons.AutoMirrored.Rounded.VolumeUp,
                 contentDescription = "Volume +",
                 testTag = "bt_dock_vol_up",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).guideTarget(GuideTargets.TOUCHPAD_DOCK_VOL_UP),
                 onStep = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_VOLUME_UP) },
               )
               DockQuickButton(
                 icon = Icons.AutoMirrored.Rounded.VolumeOff,
                 contentDescription = "Mute",
                 testTag = "bt_dock_mute",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).guideTarget(GuideTargets.TOUCHPAD_DOCK_MUTE),
                 onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_MUTE) },
               )
               DockQuickButton(
                 icon = Icons.Rounded.PlayArrow,
                 contentDescription = "Play/Pause",
                 testTag = "bt_dock_play_pause",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).guideTarget(GuideTargets.TOUCHPAD_DOCK_PLAY_PAUSE),
                 onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_PLAY_PAUSE) },
               )
               DockQuickButton(
                 icon = Icons.Rounded.MoreHoriz,
                 contentDescription = "More",
                 testTag = "bt_dock_more",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).guideTarget(GuideTargets.TOUCHPAD_DOCK_MORE),
                 onClick = { viewModel.openMoreSheet() },
               )
               DockQuickButton(
@@ -1358,7 +1364,7 @@ fun TouchpadScreen(
                   },
                 active = state.inputMode == TouchpadInputMode.KEYBOARD,
                 testTag = "bt_touchpad_mode_toggle",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).guideTarget(GuideTargets.TOUCHPAD_DOCK_KEYBOARD),
                 onClick = { viewModel.toggleInputMode() },
               )
             }

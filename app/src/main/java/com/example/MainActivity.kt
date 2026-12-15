@@ -12,14 +12,22 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.compose.rememberNavController
 import com.example.nexremote.bluetoothhid.BluetoothHidManager
 import com.example.nexremote.data.repository.AutoReconnectCoordinator
 import com.example.nexremote.domain.model.AppSettings
 import com.example.nexremote.domain.repository.SettingsRepository
+import com.example.nexremote.presentation.guide.GuideController
+import com.example.nexremote.presentation.guide.GuideOverlay
+import com.example.nexremote.presentation.guide.LocalGuideController
 import com.example.nexremote.presentation.navigation.NexRemoteRootScaffold
 import com.example.nexremote.presentation.theme.NexRemoteTheme
 import dagger.hilt.android.AndroidEntryPoint
@@ -30,6 +38,7 @@ class MainActivity : ComponentActivity(), com.example.nexremote.bluetoothhid.Har
   @Inject lateinit var settingsRepository: SettingsRepository
   @Inject lateinit var autoReconnectCoordinator: AutoReconnectCoordinator
   @Inject lateinit var bluetoothHidManager: BluetoothHidManager
+  @Inject lateinit var guideController: GuideController
 
   private var volumeKeyInterceptor: ((android.view.KeyEvent) -> Boolean)? = null
 
@@ -80,7 +89,18 @@ class MainActivity : ComponentActivity(), com.example.nexremote.bluetoothhid.Har
         }
       }
 
-      NexRemoteTheme { NexRemoteRootScaffold() }
+      val navController = rememberNavController()
+      CompositionLocalProvider(LocalGuideController provides guideController) {
+        NexRemoteTheme {
+          Box(modifier = Modifier.fillMaxSize()) {
+            NexRemoteRootScaffold(navController = navController)
+            GuideOverlay(
+              controller = guideController,
+              navController = navController,
+            )
+          }
+        }
+      }
     }
   }
 

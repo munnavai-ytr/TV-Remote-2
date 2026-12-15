@@ -63,6 +63,8 @@ import com.example.nexremote.domain.model.ConnectionState
 import com.example.nexremote.domain.model.ProtocolType
 import com.example.nexremote.domain.model.TvDevice
 import com.example.nexremote.domain.repository.DiscoveryStatus
+import com.example.nexremote.presentation.guide.GuideTargets
+import com.example.nexremote.presentation.guide.guideTarget
 import com.example.nexremote.presentation.components.ConnectionStatusPill
 import com.example.nexremote.presentation.components.DeviceCard
 import com.example.nexremote.presentation.components.EmptyStatePanel
@@ -159,6 +161,7 @@ fun HomeScreen(
                 .minimumInteractiveComponentSize()
                 .clip(RoundedCornerShape(999.dp))
                 .clickable { onNavigateToBluetoothTouchpad() }
+                .guideTarget(GuideTargets.HOME_BT_CHIP)
                 .testTag("home_bluetooth_status_chip"),
           ) {
             Row(
@@ -289,7 +292,11 @@ fun HomeScreen(
           OutlinedButton(
             onClick = onNavigateToBluetoothTouchpad,
             border = BorderStroke(1.dp, HairlineBorder),
-            modifier = Modifier.fillMaxWidth().testTag("home_bluetooth_touchpad_button"),
+            modifier =
+              Modifier
+                .fillMaxWidth()
+                .guideTarget(GuideTargets.HOME_TOUCHPAD_BUTTON)
+                .testTag("home_bluetooth_touchpad_button"),
           ) {
             Icon(
               imageVector = Icons.Rounded.Bluetooth,
@@ -308,6 +315,7 @@ fun HomeScreen(
             Modifier
               .fillMaxWidth()
               .clickable { onNavigateToTutorial() }
+              .guideTarget(GuideTargets.HOME_TUTORIAL_CARD)
               .testTag("home_tutorial_card"),
         ) {
           Row(
