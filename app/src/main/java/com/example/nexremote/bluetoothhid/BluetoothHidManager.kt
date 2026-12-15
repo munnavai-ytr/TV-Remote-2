@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +33,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 enum class HidConnectionState {
   DISCONNECTED,
@@ -93,6 +96,10 @@ class BluetoothHidManager @Inject constructor(
   @Volatile private var reportDispatcher: ExecutorCoroutineDispatcher? = null
   @Volatile private var reportScope: CoroutineScope? = null
   @Volatile private var heldMouseButtons: Int = HidDescriptors.MOUSE_BUTTON_NONE
+  private val mouseButtonGeneration = AtomicLong(0L)
+  private val mouseActionMutex = Mutex()
+  @Volatile private var pinchCtrlHeld: Boolean = false
+  @Volatile private var pinchCtrlReleaseJob: Job? = null
   @Volatile private var pendingConnectAddress: String? = null
   @Volatile private var queuedConnectAddress: String? = null
   @Volatile private var userInitiatedDisconnect: Boolean = false
@@ -244,9 +251,11 @@ class BluetoothHidManager @Inject constructor(
   fun stopSession() {
     reconnectJob?.cancel()
     reconnectJob = null
+    pinchCtrlReleaseJob?.cancel()
+    pinchCtrlReleaseJob = null
     stopConnectedForegroundService()
     unregisterBluetoothReceiverSafely()
-    releaseHeldMouseButtonsSync()
+    releaseHeldInputsSync()
     tearDownProxyOnly()
     reportScope?.cancel()
     reportScope = null
@@ -290,7 +299,9 @@ class BluetoothHidManager @Inject constructor(
     queuedConnectAddress = null
     reconnectJob?.cancel()
     reconnectJob = null
-    releaseHeldMouseButtonsSync()
+    pinchCtrlReleaseJob?.cancel()
+    pinchCtrlReleaseJob = null
+    releaseHeldInputsSync()
     stopConnectedForegroundService()
     sessionP?.disconnectActive()
   }
@@ -332,36 +343,124 @@ class BluetoothHidManager @Inject constructor(
     }
   }
 
-  fun setLeftButtonDown(down: Boolean) {
-    val newButtons =
-      if (down) heldMouseButtons or HidDescriptors.MOUSE_BUTTON_LEFT
-      else heldMouseButtons and HidDescriptors.MOUSE_BUTTON_LEFT.inv()
-    heldMouseButtons = newButtons
+  fun sendPinchZoom(wheelDelta: Int) {
+    if (_connectionState.value != HidConnectionState.CONNECTED) return
+    if (wheelDelta == 0) return
+    pinchCtrlReleaseJob?.cancel()
+    pinchCtrlReleaseJob = null
+    val scope = reportScope ?: return
+    scope.launch {
+      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
+      if (!pinchCtrlHeld) {
+        pinchCtrlHeld = true
+        sendKeyboardReportInternal(HidDescriptors.keyboardReport(HidKeyMap.MOD_LEFT_CTRL, 0x00))
+      }
+      var remWheel = wheelDelta
+      while (remWheel != 0) {
+        val stepWheel = remWheel.coerceIn(-127, 127)
+        sendMouseReportInternal(
+          buttons = heldMouseButtons,
+          dx = 0,
+          dy = 0,
+          wheel = stepWheel,
+          pan = 0,
+        )
+        remWheel -= stepWheel
+      }
+    }
+  }
+
+  fun schedulePinchCtrlRelease(delayMs: Long = 150L) {
+    pinchCtrlReleaseJob?.cancel()
+    if (!pinchCtrlHeld) return
+    val scope = reportScope ?: run {
+      pinchCtrlHeld = false
+      return
+    }
+    pinchCtrlReleaseJob =
+      scope.launch {
+        delay(delayMs)
+        if (pinchCtrlHeld) {
+          pinchCtrlHeld = false
+          if (_connectionState.value == HidConnectionState.CONNECTED) {
+            sendKeyboardReportInternal(HidDescriptors.emptyKeyboardReport())
+          }
+        }
+      }
+  }
+
+  fun releasePinchCtrlNow() {
+    pinchCtrlReleaseJob?.cancel()
+    pinchCtrlReleaseJob = null
+    if (!pinchCtrlHeld) return
+    pinchCtrlHeld = false
     if (_connectionState.value != HidConnectionState.CONNECTED) return
     val scope = reportScope ?: return
     scope.launch {
-      sendMouseReportInternal(buttons = newButtons, dx = 0, dy = 0, wheel = 0)
+      if (_connectionState.value == HidConnectionState.CONNECTED) {
+        sendKeyboardReportInternal(HidDescriptors.emptyKeyboardReport())
+      }
+    }
+  }
+
+  fun setLeftButtonDown(down: Boolean) {
+    val gen = if (down) mouseButtonGeneration.get() else -1L
+    if (_connectionState.value != HidConnectionState.CONNECTED) {
+      if (!down) {
+        mouseButtonGeneration.incrementAndGet()
+        heldMouseButtons = heldMouseButtons and HidDescriptors.MOUSE_BUTTON_LEFT.inv()
+      }
+      return
+    }
+    val scope = reportScope ?: return
+    scope.launch {
+      mouseActionMutex.withLock {
+        if (down && gen != mouseButtonGeneration.get()) return@withLock
+        val newButtons =
+          if (down) heldMouseButtons or HidDescriptors.MOUSE_BUTTON_LEFT
+          else heldMouseButtons and HidDescriptors.MOUSE_BUTTON_LEFT.inv()
+        heldMouseButtons = newButtons
+        if (_connectionState.value == HidConnectionState.CONNECTED) {
+          sendMouseReportInternal(buttons = newButtons, dx = 0, dy = 0, wheel = 0)
+          if (down) {
+            delay(10L)
+          }
+        }
+      }
     }
   }
 
   fun releaseAllMouseButtons() {
-    if (heldMouseButtons == HidDescriptors.MOUSE_BUTTON_NONE) return
+    mouseButtonGeneration.incrementAndGet()
+    val wasHeld = heldMouseButtons != HidDescriptors.MOUSE_BUTTON_NONE
     heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
     if (_connectionState.value != HidConnectionState.CONNECTED) return
     val scope = reportScope ?: return
-    scope.launch {
-      sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_NONE, dx = 0, dy = 0, wheel = 0)
+    if (wasHeld) {
+      scope.launch {
+        mouseActionMutex.withLock {
+          heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
+          if (_connectionState.value == HidConnectionState.CONNECTED) {
+            sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_NONE, dx = 0, dy = 0, wheel = 0)
+          }
+        }
+      }
     }
   }
 
   fun sendLeftClick() {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
+    val gen = mouseButtonGeneration.get()
     val scope = reportScope ?: return
     scope.launch {
-      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_LEFT, dx = 0, dy = 0, wheel = 0)
-      delay(15L)
-      sendMouseReportInternal(buttons = heldMouseButtons, dx = 0, dy = 0, wheel = 0)
+      mouseActionMutex.withLock {
+        if (_connectionState.value != HidConnectionState.CONNECTED) return@withLock
+        if (gen != mouseButtonGeneration.get()) return@withLock
+        sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_LEFT, dx = 0, dy = 0, wheel = 0)
+        delay(15L)
+        sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_NONE, dx = 0, dy = 0, wheel = 0)
+        delay(8L)
+      }
     }
   }
 
@@ -369,10 +468,30 @@ class BluetoothHidManager @Inject constructor(
     if (_connectionState.value != HidConnectionState.CONNECTED) return
     val scope = reportScope ?: return
     scope.launch {
-      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_RIGHT, dx = 0, dy = 0, wheel = 0)
-      delay(15L)
-      sendMouseReportInternal(buttons = heldMouseButtons, dx = 0, dy = 0, wheel = 0)
+      mouseActionMutex.withLock {
+        if (_connectionState.value != HidConnectionState.CONNECTED) return@withLock
+        sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_RIGHT, dx = 0, dy = 0, wheel = 0)
+        delay(15L)
+        sendMouseReportInternal(buttons = heldMouseButtons, dx = 0, dy = 0, wheel = 0)
+      }
+    }
+  }
+
+  fun sendMiddleClick() {
+    if (_connectionState.value != HidConnectionState.CONNECTED) return
+    val scope = reportScope ?: return
+    scope.launch {
+      mouseActionMutex.withLock {
+        if (_connectionState.value != HidConnectionState.CONNECTED) return@withLock
+        sendMouseReportInternal(
+          buttons = heldMouseButtons or HidDescriptors.MOUSE_BUTTON_MIDDLE,
+          dx = 0,
+          dy = 0,
+          wheel = 0,
+        )
+        delay(15L)
+        sendMouseReportInternal(buttons = heldMouseButtons, dx = 0, dy = 0, wheel = 0)
+      }
     }
   }
 
@@ -469,7 +588,8 @@ class BluetoothHidManager @Inject constructor(
     )
   }
 
-  private fun releaseHeldMouseButtonsSync() {
+  private fun releaseHeldInputsSync() {
+    mouseButtonGeneration.incrementAndGet()
     if (heldMouseButtons != HidDescriptors.MOUSE_BUTTON_NONE) {
       heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
@@ -478,6 +598,17 @@ class BluetoothHidManager @Inject constructor(
         sessionP?.sendReport(
           reportId = HidDescriptors.REPORT_ID_MOUSE,
           data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_NONE, 0, 0, 0, 0),
+        )
+      }
+    }
+    if (pinchCtrlHeld) {
+      pinchCtrlHeld = false
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+        _connectionState.value == HidConnectionState.CONNECTED
+      ) {
+        sessionP?.sendReport(
+          reportId = HidDescriptors.REPORT_ID_KEYBOARD,
+          data = HidDescriptors.emptyKeyboardReport(),
         )
       }
     }
@@ -496,7 +627,11 @@ class BluetoothHidManager @Inject constructor(
       sessionP?.close()
     }
     sessionP = null
+    mouseButtonGeneration.incrementAndGet()
     heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
+    pinchCtrlReleaseJob?.cancel()
+    pinchCtrlReleaseJob = null
+    pinchCtrlHeld = false
     pendingConnectAddress = null
     _registered.value = false
     _connectionState.value = HidConnectionState.DISCONNECTED
@@ -596,6 +731,11 @@ class BluetoothHidManager @Inject constructor(
           if (closed) return
           _registered.value = registered
           if (!registered) {
+            mouseButtonGeneration.incrementAndGet()
+            heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
+            pinchCtrlReleaseJob?.cancel()
+            pinchCtrlReleaseJob = null
+            pinchCtrlHeld = false
             activeHostDevice = null
             _connectionState.value = HidConnectionState.DISCONNECTED
             _connectedDeviceName.value = null
@@ -660,7 +800,11 @@ class BluetoothHidManager @Inject constructor(
                 addr != null &&
                   (addr == pendingConnectAddress || addr == previousActiveAddr)
               if (previousActiveAddr == addr || activeHostDevice == null) {
+                mouseButtonGeneration.incrementAndGet()
                 heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
+                pinchCtrlReleaseJob?.cancel()
+                pinchCtrlReleaseJob = null
+                pinchCtrlHeld = false
                 activeHostDevice = null
                 _connectionState.value = HidConnectionState.DISCONNECTED
                 _connectedDeviceName.value = null
@@ -744,7 +888,11 @@ class BluetoothHidManager @Inject constructor(
 
         override fun onVirtualCableUnplug(device: BluetoothDevice?) {
           if (closed) return
+          mouseButtonGeneration.incrementAndGet()
           heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
+          pinchCtrlReleaseJob?.cancel()
+          pinchCtrlReleaseJob = null
+          pinchCtrlHeld = false
           val unpluggedAddr = device?.address ?: activeHostDevice?.address
           if (device == null || activeHostDevice?.address == device.address) {
             activeHostDevice = null
@@ -791,6 +939,11 @@ class BluetoothHidManager @Inject constructor(
           if (profile != BluetoothProfile.HID_DEVICE) return
           hidDevice = null
           activeHostDevice = null
+          mouseButtonGeneration.incrementAndGet()
+          heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
+          pinchCtrlReleaseJob?.cancel()
+          pinchCtrlReleaseJob = null
+          pinchCtrlHeld = false
           _registered.value = false
           _connectionState.value = HidConnectionState.DISCONNECTED
           _connectedDeviceName.value = null

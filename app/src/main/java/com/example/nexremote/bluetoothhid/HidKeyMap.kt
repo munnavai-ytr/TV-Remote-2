@@ -24,9 +24,15 @@ object HidKeyMap {
   const val MOD_LEFT_GUI: Byte = 0x08
 
   const val KEY_ENTER: Byte = 0x28
+  const val KEY_ESC: Byte = 0x29
   const val KEY_BACKSPACE: Byte = 0x2A
   const val KEY_TAB: Byte = 0x2B
   const val KEY_SPACE: Byte = 0x2C
+  const val KEY_HOME: Byte = 0x4A
+  const val KEY_PAGE_UP: Byte = 0x4B
+  const val KEY_DELETE: Byte = 0x4C
+  const val KEY_END: Byte = 0x4D
+  const val KEY_PAGE_DOWN: Byte = 0x4E
   const val KEY_RIGHT_ARROW: Byte = 0x4F
   const val KEY_LEFT_ARROW: Byte = 0x50
   const val KEY_DOWN_ARROW: Byte = 0x51

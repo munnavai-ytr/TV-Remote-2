@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:;" />
+  <title>NexRemote 3D Tutorial</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app-root">
+    <!-- 3D Viewport Area -->
+    <main id="stage-wrap">
+      <canvas id="scene-canvas"></canvas>
+      <div id="labels-layer" aria-hidden="true"></div>
+      <div id="drag-hint">ঘুরিয়ে দেখতে আঙুল দিয়ে টানুন</div>
+
+      <!-- Completion Overlay Card -->
+      <div id="completion-card" class="hidden" role="dialog" aria-label="Tutorial Completed">
+        <div class="completion-badge">✓</div>
+        <h2>শেষ! এখন নিজে চেষ্টা করুন</h2>
+        <p>সব কন্ট্রোল দেখা হয়ে গেছে। এবার আপনার টিভি ও বক্সে ব্যবহার শুরু করুন।</p>
+        <div class="completion-actions">
+          <button id="btn-restart-all" type="button" class="btn-secondary">আবার দেখুন</button>
+          <button id="btn-close-tutorial" type="button" class="btn-primary">টিউটোরিয়াল বন্ধ করুন</button>
+        </div>
+      </div>
+
+      <!-- Offline Fallback View (shown if Three.js CDN fails to load) -->
+      <div id="offline-fallback" class="hidden">
+        <div class="offline-banner">
+          <span class="offline-dot"></span>
+          <span>ইন্টারনেট চালু করে আবার খুলুন</span>
+        </div>
+        <div id="offline-cards-list"></div>
+      </div>
+    </main>
+
+    <!-- Caption Card Below Scene -->
+    <section id="caption-card" aria-live="polite">
+      <div class="caption-header">
+        <span id="lesson-counter" class="lesson-pill">১ / ১৬</span>
+        <span id="loop-status" class="loop-pill">লুপ ১/২</span>
+      </div>
+      <h1 id="lesson-title"></h1>
+      <p id="lesson-caption"></p>
+      <div class="loop-track">
+        <div id="loop-bar"></div>
+      </div>
+    </section>
+
+    <!-- Video-style Bottom Player Controls -->
+    <footer id="player-bar">
+      <div id="dots-row" role="tablist" aria-label="Lessons progress"></div>
+      <div class="controls-row">
+        <button id="btn-prev" type="button" class="ctrl-btn" aria-label="Previous lesson">◀ আগের</button>
+        <button id="btn-play-pause" type="button" class="ctrl-btn ctrl-primary" aria-label="Pause">⏸ থামান</button>
+        <button id="btn-next" type="button" class="ctrl-btn" aria-label="Next lesson">পরের ▶</button>
+        <button id="btn-replay" type="button" class="ctrl-btn ctrl-replay" aria-label="Replay">↻ আবার দেখুন</button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="lessons.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -39,6 +39,7 @@ object HidDescriptors {
   const val CONSUMER_USAGE_SEARCH: Int = 0x0221
   const val CONSUMER_USAGE_HOME: Int = 0x0223
   const val CONSUMER_USAGE_BACK: Int = 0x0224
+  const val CONSUMER_USAGE_FORWARD: Int = 0x0225
 
   const val SYSTEM_CONTROL_NONE: Byte = 0x00
   const val SYSTEM_CONTROL_POWER_DOWN: Byte = 0x01

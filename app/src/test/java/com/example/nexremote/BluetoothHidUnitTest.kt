@@ -7,13 +7,17 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import com.example.nexremote.bluetoothhid.BluetoothHidManager
 import com.example.nexremote.bluetoothhid.HidDescriptors
 import com.example.nexremote.bluetoothhid.HidKeyMap
+import com.example.nexremote.bluetoothhid.ThreeFingerSwipeAction
 import com.example.nexremote.bluetoothhid.TouchpadInputMode
 import com.example.nexremote.bluetoothhid.TouchpadPointerMath
 import com.example.nexremote.bluetoothhid.TouchpadScreen
 import com.example.nexremote.bluetoothhid.TouchpadViewModel
+import com.example.nexremote.bluetoothhid.TwoFingerGestureDecision
 import com.example.nexremote.domain.model.DeviceCapability
 import com.example.nexremote.domain.model.RemoteKey
 import com.example.nexremote.drivers.BluetoothHidRemoteDriver
@@ -326,6 +330,148 @@ class BluetoothHidUnitTest {
       composeRule.onNodeWithTag("bt_dock_more").assertIsDisplayed()
       composeRule.onNodeWithTag("bt_touchpad_mode_toggle").assertIsDisplayed()
       composeRule.onNodeWithText("Not connected - tap to connect").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_keyboard_special_keys_row").assertDoesNotExist()
+    }
+  }
+
+  @Test
+  fun `phase 2 constants gesture classifiers and tap-and-drag window behave as specified`() {
+    assertEquals(0x04, HidDescriptors.MOUSE_BUTTON_MIDDLE)
+    assertEquals(0x0225, HidDescriptors.CONSUMER_USAGE_FORWARD)
+    assertEquals(0x29.toByte(), HidKeyMap.KEY_ESC)
+    assertEquals(0x4A.toByte(), HidKeyMap.KEY_HOME)
+    assertEquals(0x4B.toByte(), HidKeyMap.KEY_PAGE_UP)
+    assertEquals(0x4C.toByte(), HidKeyMap.KEY_DELETE)
+    assertEquals(0x4D.toByte(), HidKeyMap.KEY_END)
+    assertEquals(0x4E.toByte(), HidKeyMap.KEY_PAGE_DOWN)
+
+    // Two-finger pinch vs scroll decision
+    assertEquals(
+      TwoFingerGestureDecision.UNDECIDED,
+      TouchpadPointerMath.classifyTwoFingerGesture(avgDistancePx = 10f, spreadDeltaPx = 10f, thresholdPx = 12f),
+    )
+    assertEquals(
+      TwoFingerGestureDecision.PINCH,
+      TouchpadPointerMath.classifyTwoFingerGesture(avgDistancePx = 5f, spreadDeltaPx = 14f, thresholdPx = 12f),
+    )
+    assertEquals(
+      TwoFingerGestureDecision.SCROLL,
+      TouchpadPointerMath.classifyTwoFingerGesture(avgDistancePx = 15f, spreadDeltaPx = 4f, thresholdPx = 12f),
+    )
+
+    // Three-finger swipe classification
+    assertEquals(
+      ThreeFingerSwipeAction.NONE,
+      TouchpadPointerMath.classifyThreeFingerSwipe(netDxPx = -48f, netDyPx = 0f, thresholdPx = 48f),
+    )
+    assertEquals(
+      ThreeFingerSwipeAction.BACK,
+      TouchpadPointerMath.classifyThreeFingerSwipe(netDxPx = -60f, netDyPx = 12f, thresholdPx = 48f),
+    )
+    assertEquals(
+      ThreeFingerSwipeAction.FORWARD,
+      TouchpadPointerMath.classifyThreeFingerSwipe(netDxPx = 60f, netDyPx = -10f, thresholdPx = 48f),
+    )
+    assertEquals(
+      ThreeFingerSwipeAction.HOME,
+      TouchpadPointerMath.classifyThreeFingerSwipe(netDxPx = 8f, netDyPx = -64f, thresholdPx = 48f),
+    )
+    assertEquals(
+      ThreeFingerSwipeAction.NONE,
+      TouchpadPointerMath.classifyThreeFingerSwipe(netDxPx = 8f, netDyPx = 64f, thresholdPx = 48f),
+    )
+
+    // Tap-and-drag 250ms / 40dp window
+    assertTrue(TouchpadPointerMath.isWithinTapAndDragWindow(elapsedMs = 150L, distancePx = 30f, maxDistancePx = 40f))
+    assertFalse(TouchpadPointerMath.isWithinTapAndDragWindow(elapsedMs = 260L, distancePx = 10f, maxDistancePx = 40f))
+    assertFalse(TouchpadPointerMath.isWithinTapAndDragWindow(elapsedMs = 100L, distancePx = 45f, maxDistancePx = 40f))
+  }
+
+  @Test
+  fun `sticky Ctrl and Alt toggle cleanly and auto-release after next key or mode switch`() {
+    val testDispatcher = kotlinx.coroutines.test.UnconfinedTestDispatcher()
+    Dispatchers.setMain(testDispatcher)
+    try {
+      runTest(testDispatcher) {
+        val manager = BluetoothHidManager(context)
+        val vm = TouchpadViewModel(manager)
+
+        vm.toggleInputMode()
+        assertEquals(TouchpadInputMode.KEYBOARD, vm.uiState.value.inputMode)
+
+        // Tap once to arm, tap again to disarm
+        vm.toggleCtrlSticky()
+        assertTrue(vm.uiState.value.ctrlArmed)
+        vm.toggleCtrlSticky()
+        assertFalse(vm.uiState.value.ctrlArmed)
+
+        // Arm Ctrl & Alt, send typed char -> both auto-release
+        vm.toggleCtrlSticky()
+        vm.toggleAltSticky()
+        assertTrue(vm.uiState.value.ctrlArmed)
+        assertTrue(vm.uiState.value.altArmed)
+        vm.onSoftKeyboardTextChanged(HidKeyMap.SENTINEL_BUFFER + "a")
+        assertFalse(vm.uiState.value.ctrlArmed)
+        assertFalse(vm.uiState.value.altArmed)
+
+        // Arm Ctrl, send special key -> auto-releases
+        vm.toggleCtrlSticky()
+        assertTrue(vm.uiState.value.ctrlArmed)
+        vm.onKeyPress(HidKeyMap.KEY_ESC)
+        assertFalse(vm.uiState.value.ctrlArmed)
+
+        // Arm Alt, toggle back to Touchpad -> auto-clears
+        vm.toggleAltSticky()
+        assertTrue(vm.uiState.value.altArmed)
+        vm.toggleInputMode()
+        assertFalse(vm.uiState.value.altArmed)
+      }
+    } finally {
+      Dispatchers.resetMain()
+    }
+  }
+
+  @Test
+  fun `keyboard special keys row appears only in keyboard mode and toggles sticky modifiers`() {
+    val app = context as Application
+    Shadows.shadowOf(app).grantPermissions(
+      Manifest.permission.BLUETOOTH_CONNECT,
+      Manifest.permission.BLUETOOTH_ADVERTISE,
+    )
+    val manager = BluetoothHidManager(context)
+    val vm = TouchpadViewModel(manager)
+
+    composeRule.setContent {
+      NexRemoteTheme {
+        TouchpadScreen(
+          onBackClick = {},
+          viewModel = vm,
+        )
+      }
+    }
+    composeRule.waitForIdle()
+
+    if (vm.uiState.value.hidSupported) {
+      composeRule.onNodeWithTag("bt_keyboard_special_keys_row").assertDoesNotExist()
+      composeRule.onNodeWithTag("bt_touchpad_mode_toggle").performClick()
+      composeRule.waitForIdle()
+
+      composeRule.onNodeWithTag("bt_keyboard_special_keys_row").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_key_esc").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_key_tab").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_key_ctrl").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_key_alt").assertIsDisplayed()
+      composeRule.onNodeWithTag("bt_key_left").assertIsDisplayed()
+
+      composeRule.onNodeWithTag("bt_key_pgdn").performScrollTo().assertIsDisplayed()
+
+      composeRule.onNodeWithTag("bt_key_ctrl").performScrollTo().performClick()
+      composeRule.waitForIdle()
+      assertTrue(vm.uiState.value.ctrlArmed)
+
+      composeRule.onNodeWithTag("bt_key_esc").performScrollTo().performClick()
+      composeRule.waitForIdle()
+      assertFalse(vm.uiState.value.ctrlArmed)
     }
   }
 }

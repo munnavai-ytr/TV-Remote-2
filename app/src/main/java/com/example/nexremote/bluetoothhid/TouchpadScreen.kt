@@ -12,7 +12,9 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -27,6 +29,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -45,10 +48,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
@@ -74,6 +79,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -96,10 +102,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -133,6 +141,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+interface HardwareVolumeKeyHost {
+  fun setVolumeKeyInterceptor(handler: ((KeyEvent) -> Boolean)?)
+}
+
 private enum class ScrollAxis {
   VERTICAL,
   HORIZONTAL,
@@ -143,6 +155,7 @@ private enum class ScrollAxis {
 fun TouchpadScreen(
   onBackClick: () -> Unit,
   modifier: Modifier = Modifier,
+  onOpenTutorial: () -> Unit = {},
   viewModel: TouchpadViewModel = hiltViewModel(),
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -171,24 +184,97 @@ fun TouchpadScreen(
     }
   }
 
-  // Refresh permissions & Bluetooth state when returning from system settings dialogs
+  var isForeground by remember {
+    mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+  }
+
+  // Track foreground state and refresh permissions/Bluetooth on resume
   DisposableEffect(lifecycleOwner) {
     val observer =
       LifecycleEventObserver { _, event ->
-        if (event == Lifecycle.Event.ON_RESUME) {
-          viewModel.onResume()
+        when (event) {
+          Lifecycle.Event.ON_RESUME -> {
+            isForeground = true
+            viewModel.onResume()
+          }
+          Lifecycle.Event.ON_PAUSE -> {
+            isForeground = false
+          }
+          else -> Unit
         }
       }
     lifecycleOwner.lifecycle.addObserver(observer)
     onDispose {
+      isForeground = false
       lifecycleOwner.lifecycle.removeObserver(observer)
     }
   }
 
-  // Ensure any held mouse button is released if switching to KEYBOARD mode
+  // Intercept hardware Volume + / - keys while TouchpadScreen is open and in foreground
+  val volumeRepeatJob = remember { mutableStateOf<Job?>(null) }
+  val activeVolumeKeyCode = remember { mutableStateOf<Int?>(null) }
+  val latestForeground by rememberUpdatedState(isForeground)
+
+  fun handleHardwareVolumeEvent(keyEvent: KeyEvent): Boolean {
+    if (!latestForeground) return false
+    val usage =
+      when (keyEvent.keyCode) {
+        KeyEvent.KEYCODE_VOLUME_UP -> HidDescriptors.CONSUMER_USAGE_VOLUME_UP
+        KeyEvent.KEYCODE_VOLUME_DOWN -> HidDescriptors.CONSUMER_USAGE_VOLUME_DOWN
+        else -> return false
+      }
+    when (keyEvent.action) {
+      KeyEvent.ACTION_DOWN -> {
+        if (keyEvent.repeatCount == 0 && activeVolumeKeyCode.value != keyEvent.keyCode) {
+          activeVolumeKeyCode.value = keyEvent.keyCode
+          volumeRepeatJob.value?.cancel()
+          viewModel.onConsumerKey(usage)
+          volumeRepeatJob.value =
+            scope.launch {
+              delay(400L)
+              while (isActive) {
+                viewModel.onConsumerKey(usage)
+                delay(125L)
+              }
+            }
+        }
+        return true
+      }
+      KeyEvent.ACTION_UP -> {
+        if (activeVolumeKeyCode.value == keyEvent.keyCode || keyEvent.isCanceled) {
+          activeVolumeKeyCode.value = null
+          volumeRepeatJob.value?.cancel()
+          volumeRepeatJob.value = null
+        }
+        return true
+      }
+    }
+    return true
+  }
+
+  DisposableEffect(context, isForeground) {
+    val volumeHost = context.findActivity() as? HardwareVolumeKeyHost
+    if (isForeground) {
+      volumeHost?.setVolumeKeyInterceptor { keyEvent -> handleHardwareVolumeEvent(keyEvent) }
+    } else {
+      activeVolumeKeyCode.value = null
+      volumeRepeatJob.value?.cancel()
+      volumeRepeatJob.value = null
+      volumeHost?.setVolumeKeyInterceptor(null)
+    }
+    onDispose {
+      activeVolumeKeyCode.value = null
+      volumeRepeatJob.value?.cancel()
+      volumeRepeatJob.value = null
+      volumeHost?.setVolumeKeyInterceptor(null)
+    }
+  }
+
+  // Ensure any held mouse button or pinch Ctrl modifier is released if switching to KEYBOARD mode
   LaunchedEffect(state.inputMode) {
     if (state.inputMode != TouchpadInputMode.TOUCHPAD) {
       viewModel.onReleaseAllButtons()
+      viewModel.onReleasePinchCtrlNow()
     }
   }
 
@@ -256,6 +342,7 @@ fun TouchpadScreen(
       modifier
         .fillMaxSize()
         .background(MaterialTheme.colorScheme.background)
+        .onPreviewKeyEvent { keyEvent -> handleHardwareVolumeEvent(keyEvent.nativeKeyEvent) }
         .padding(NexSpacing.md),
   ) {
     when {
@@ -418,6 +505,9 @@ fun TouchpadScreen(
 
         val tapSlopPx = with(density) { 10.dp.toPx() }
         val twoFingerSlopPx = with(density) { 12.dp.toPx() }
+        val tapDragWindowPx = with(density) { 40.dp.toPx() }
+        val threeFingerSwipePx = with(density) { 48.dp.toPx() }
+        val pinchNotchPx = with(density) { 16.dp.toPx() }
         val scrollNotchPx = with(density) { 10.dp.toPx() }
         val densityVal = density.density.coerceAtLeast(1f)
 
@@ -426,6 +516,8 @@ fun TouchpadScreen(
           onDispose {
             sharedMomentumJob.value?.cancel()
             sharedMomentumJob.value = null
+            viewModel.onReleaseAllButtons()
+            viewModel.onReleasePinchCtrlNow()
           }
         }
 
@@ -477,280 +569,508 @@ fun TouchpadScreen(
                   .pointerInput(state.inputMode, isConnected) {
                     if (latestInputMode != TouchpadInputMode.TOUCHPAD) return@pointerInput
 
-                    awaitPointerEventScope {
-                      val startPositions = mutableMapOf<PointerId, Offset>()
-                      var maxPointers = 0
-                      var firstDownMs = 0L
-                      var maxTravelPx = 0f
-                      var isDragging = false
-                      var isScrolling = false
-                      var lockedAxis: ScrollAxis? = null
-                      var twoFingerNetDx = 0f
-                      var twoFingerNetDy = 0f
-                      var scrollNotchRemainder = 0f
-                      var lastScrollSampleMs = 0L
-                      var lastScrollEmitNs = 0L
-                      var smoothedVelNotchesPerSec = 0f
-                      var lastScrollVelMs = 0L
-                      var remX = 0f
-                      var remY = 0f
-                      var bufferedDx = 0f
-                      var bufferedDy = 0f
-                      var lastEmitNs = 0L
-                      var lastSampleMs = 0L
-                      var longPressJob: Job? = null
-                      var gestureActive = false
+                    try {
+                      awaitPointerEventScope {
+                        val startPositions = mutableMapOf<PointerId, Offset>()
+                        var maxPointers = 0
+                        var firstDownMs = 0L
+                        var maxTravelPx = 0f
+                        var isDragging = false
+                        var isTapDragging = false
+                        var dragHapticFired = false
+                        var lastSingleTapUpMs = 0L
+                        var lastSingleTapPos = Offset.Zero
+                        var lastSingleFingerPos = Offset.Zero
+                        var isScrolling = false
+                        var lockedAxis: ScrollAxis? = null
+                        var twoFingerDecision = TwoFingerGestureDecision.UNDECIDED
+                        var twoFingerAnchorAvg = Offset.Zero
+                        var twoFingerAnchorSpread = 0f
+                        var lastTwoFingerSpread = 0f
+                        var pinchNotchRemainder = 0f
+                        var lastPinchEmitNs = 0L
+                        var pinchActivatedInGesture = false
+                        var twoFingerNetDx = 0f
+                        var twoFingerNetDy = 0f
+                        var threeFingerNetDx = 0f
+                        var threeFingerNetDy = 0f
+                        var threeFingerSwipeFired = false
+                        var scrollNotchRemainder = 0f
+                        var lastScrollSampleMs = 0L
+                        var lastScrollEmitNs = 0L
+                        var smoothedVelNotchesPerSec = 0f
+                        var lastScrollVelMs = 0L
+                        var remX = 0f
+                        var remY = 0f
+                        var bufferedDx = 0f
+                        var bufferedDy = 0f
+                        var lastEmitNs = 0L
+                        var lastSampleMs = 0L
+                        var longPressJob: Job? = null
+                        var gestureActive = false
 
-                      fun resetState() {
-                        longPressJob?.cancel()
-                        longPressJob = null
-                        startPositions.clear()
-                        maxPointers = 0
-                        firstDownMs = 0L
-                        maxTravelPx = 0f
-                        isDragging = false
-                        isScrolling = false
-                        lockedAxis = null
-                        twoFingerNetDx = 0f
-                        twoFingerNetDy = 0f
-                        scrollNotchRemainder = 0f
-                        lastScrollSampleMs = 0L
-                        lastScrollEmitNs = 0L
-                        smoothedVelNotchesPerSec = 0f
-                        lastScrollVelMs = 0L
-                        remX = 0f
-                        remY = 0f
-                        bufferedDx = 0f
-                        bufferedDy = 0f
-                        lastEmitNs = 0L
-                        lastSampleMs = 0L
-                        gestureActive = false
-                      }
-
-                      fun flushMove(force: Boolean) {
-                        val nowNs = System.nanoTime()
-                        if (!force && nowNs - lastEmitNs < 10_000_000L) return
-                        remX += bufferedDx
-                        remY += bufferedDy
-                        bufferedDx = 0f
-                        bufferedDy = 0f
-                        val ix = remX.toInt()
-                        val iy = remY.toInt()
-                        remX -= ix
-                        remY -= iy
-                        lastEmitNs = nowNs
-                        if ((ix != 0 || iy != 0) && latestConnected) {
-                          viewModel.onRelativeMove(ix, iy)
+                        fun resetState() {
+                          longPressJob?.cancel()
+                          longPressJob = null
+                          startPositions.clear()
+                          maxPointers = 0
+                          firstDownMs = 0L
+                          maxTravelPx = 0f
+                          isDragging = false
+                          isTapDragging = false
+                          dragHapticFired = false
+                          isScrolling = false
+                          lockedAxis = null
+                          twoFingerDecision = TwoFingerGestureDecision.UNDECIDED
+                          twoFingerAnchorAvg = Offset.Zero
+                          twoFingerAnchorSpread = 0f
+                          lastTwoFingerSpread = 0f
+                          pinchNotchRemainder = 0f
+                          lastPinchEmitNs = 0L
+                          pinchActivatedInGesture = false
+                          twoFingerNetDx = 0f
+                          twoFingerNetDy = 0f
+                          threeFingerNetDx = 0f
+                          threeFingerNetDy = 0f
+                          threeFingerSwipeFired = false
+                          scrollNotchRemainder = 0f
+                          lastScrollSampleMs = 0L
+                          lastScrollEmitNs = 0L
+                          smoothedVelNotchesPerSec = 0f
+                          lastScrollVelMs = 0L
+                          remX = 0f
+                          remY = 0f
+                          bufferedDx = 0f
+                          bufferedDy = 0f
+                          lastEmitNs = 0L
+                          lastSampleMs = 0L
+                          gestureActive = false
                         }
-                      }
 
-                      fun flushScroll(axis: ScrollAxis, force: Boolean) {
-                        val nowNs = System.nanoTime()
-                        if (!force && nowNs - lastScrollEmitNs < 16_000_000L) return
-                        val notches = scrollNotchRemainder.toInt()
-                        if (notches != 0) {
-                          scrollNotchRemainder -= notches
-                          lastScrollEmitNs = nowNs
-                          if (latestConnected) {
-                            if (axis == ScrollAxis.VERTICAL) {
-                              viewModel.onMouseScroll(wheelDelta = notches, panDelta = 0)
-                            } else {
-                              viewModel.onMouseScroll(wheelDelta = 0, panDelta = notches)
+                        fun flushMove(force: Boolean) {
+                          val nowNs = System.nanoTime()
+                          if (!force && nowNs - lastEmitNs < 10_000_000L) return
+                          remX += bufferedDx
+                          remY += bufferedDy
+                          bufferedDx = 0f
+                          bufferedDy = 0f
+                          val ix = remX.toInt()
+                          val iy = remY.toInt()
+                          remX -= ix
+                          remY -= iy
+                          lastEmitNs = nowNs
+                          if ((ix != 0 || iy != 0) && latestConnected) {
+                            viewModel.onRelativeMove(ix, iy)
+                          }
+                        }
+
+                        fun flushScroll(axis: ScrollAxis, force: Boolean) {
+                          val nowNs = System.nanoTime()
+                          if (!force && nowNs - lastScrollEmitNs < 16_000_000L) return
+                          val notches = scrollNotchRemainder.toInt()
+                          if (notches != 0) {
+                            scrollNotchRemainder -= notches
+                            lastScrollEmitNs = nowNs
+                            if (latestConnected) {
+                              if (axis == ScrollAxis.VERTICAL) {
+                                viewModel.onMouseScroll(wheelDelta = notches, panDelta = 0)
+                              } else {
+                                viewModel.onMouseScroll(wheelDelta = 0, panDelta = notches)
+                              }
                             }
                           }
                         }
-                      }
 
-                      while (true) {
-                        val event = awaitPointerEvent()
-                        val changes = event.changes
-                        val pressedChanges = changes.filter { it.pressed }
-                        val nowMs = System.currentTimeMillis()
-
-                        if (!gestureActive && pressedChanges.isNotEmpty()) {
-                          sharedMomentumJob.value?.cancel()
-                          sharedMomentumJob.value = null
-                          gestureActive = true
-                          firstDownMs = nowMs
-                          lastSampleMs = nowMs
-                          lastScrollSampleMs = nowMs
-                          lastEmitNs = System.nanoTime()
-                          lastScrollEmitNs = 0L
-                          maxPointers = pressedChanges.size
-                          pressedChanges.forEach { c ->
-                            startPositions[c.id] = c.position
+                        fun flushPinch(force: Boolean) {
+                          val nowNs = System.nanoTime()
+                          if (!force && nowNs - lastPinchEmitNs < 16_000_000L) return
+                          val notches = pinchNotchRemainder.toInt()
+                          if (notches != 0) {
+                            pinchNotchRemainder -= notches
+                            lastPinchEmitNs = nowNs
+                            if (latestConnected) {
+                              viewModel.onPinchZoom(wheelDelta = notches)
+                            }
                           }
-                          if (pressedChanges.size == 1) {
-                            longPressJob =
-                              scope.launch {
-                                delay(350L)
-                                if (gestureActive &&
-                                  maxPointers == 1 &&
-                                  maxTravelPx < tapSlopPx &&
-                                  !isDragging &&
-                                  latestInputMode == TouchpadInputMode.TOUCHPAD
-                                ) {
+                        }
+
+                        while (true) {
+                          val event = awaitPointerEvent()
+                          val changes = event.changes
+                          val pressedChanges = changes.filter { it.pressed }
+                          val nowMs = System.currentTimeMillis()
+
+                          if (!gestureActive && pressedChanges.isNotEmpty()) {
+                            sharedMomentumJob.value?.cancel()
+                            sharedMomentumJob.value = null
+                            gestureActive = true
+                            firstDownMs = nowMs
+                            lastSampleMs = nowMs
+                            lastScrollSampleMs = nowMs
+                            lastEmitNs = System.nanoTime()
+                            lastScrollEmitNs = 0L
+                            lastPinchEmitNs = 0L
+                            maxPointers = pressedChanges.size
+                            pressedChanges.forEach { c ->
+                              startPositions[c.id] = c.position
+                            }
+                            when (pressedChanges.size) {
+                              1 -> {
+                                val downPos = pressedChanges.first().position
+                                lastSingleFingerPos = downPos
+                                val elapsedSinceTap = nowMs - lastSingleTapUpMs
+                                val distFromTap = (downPos - lastSingleTapPos).getDistance()
+                                val withinTapDrag =
+                                  lastSingleTapUpMs > 0L &&
+                                    TouchpadPointerMath.isWithinTapAndDragWindow(
+                                      elapsedMs = elapsedSinceTap,
+                                      distancePx = distFromTap,
+                                      maxDistancePx = tapDragWindowPx,
+                                    )
+                                lastSingleTapUpMs = 0L
+                                if (withinTapDrag) {
+                                  isTapDragging = true
                                   isDragging = true
+                                  dragHapticFired = false
                                   if (latestConnected) {
                                     viewModel.onLeftButtonDown(true)
                                   }
+                                } else {
+                                  longPressJob =
+                                    scope.launch {
+                                      delay(350L)
+                                      if (gestureActive &&
+                                        maxPointers == 1 &&
+                                        maxTravelPx < tapSlopPx &&
+                                        !isDragging &&
+                                        latestInputMode == TouchpadInputMode.TOUCHPAD
+                                      ) {
+                                        isDragging = true
+                                        if (latestConnected) {
+                                          viewModel.onLeftButtonDown(true)
+                                          performStrongHaptic(view)
+                                        }
+                                      }
+                                    }
                                 }
                               }
-                          }
-                        } else if (gestureActive) {
-                          for (c in pressedChanges) {
-                            if (c.id !in startPositions) {
-                              startPositions[c.id] = c.position
+                              2 -> {
+                                lastSingleTapUpMs = 0L
+                                val p0 = pressedChanges[0].position
+                                val p1 = pressedChanges[1].position
+                                twoFingerAnchorAvg = (p0 + p1) / 2f
+                                twoFingerAnchorSpread = (p0 - p1).getDistance()
+                                lastTwoFingerSpread = twoFingerAnchorSpread
+                                twoFingerDecision = TwoFingerGestureDecision.UNDECIDED
+                              }
+                              else -> {
+                                lastSingleTapUpMs = 0L
+                                threeFingerNetDx = 0f
+                                threeFingerNetDy = 0f
+                                threeFingerSwipeFired = false
+                              }
                             }
-                            val origin = startPositions[c.id]
-                            if (origin != null) {
-                              maxTravelPx = max(maxTravelPx, (c.position - origin).getDistance())
+                          } else if (gestureActive) {
+                            for (c in pressedChanges) {
+                              if (c.id !in startPositions) {
+                                startPositions[c.id] = c.position
+                              }
+                              val origin = startPositions[c.id]
+                              if (origin != null) {
+                                maxTravelPx = max(maxTravelPx, (c.position - origin).getDistance())
+                              }
+                            }
+                            if (pressedChanges.size > maxPointers) {
+                              val prevMax = maxPointers
+                              maxPointers = pressedChanges.size
+                              longPressJob?.cancel()
+                              longPressJob = null
+                              // Higher finger count immediately cancels cursor movement & drag
+                              bufferedDx = 0f
+                              bufferedDy = 0f
+                              remX = 0f
+                              remY = 0f
+                              lastScrollSampleMs = nowMs
+                              if (isDragging) {
+                                isDragging = false
+                                isTapDragging = false
+                                if (latestConnected) {
+                                  viewModel.onLeftButtonDown(false)
+                                } else {
+                                  viewModel.onReleaseAllButtons()
+                                }
+                              }
+                              if (maxPointers == 2 && prevMax < 2 && pressedChanges.size == 2) {
+                                val p0 = pressedChanges[0].position
+                                val p1 = pressedChanges[1].position
+                                twoFingerAnchorAvg = (p0 + p1) / 2f
+                                twoFingerAnchorSpread = (p0 - p1).getDistance()
+                                lastTwoFingerSpread = twoFingerAnchorSpread
+                                twoFingerDecision = TwoFingerGestureDecision.UNDECIDED
+                                twoFingerNetDx = 0f
+                                twoFingerNetDy = 0f
+                                pinchNotchRemainder = 0f
+                                pinchActivatedInGesture = false
+                              }
+                              if (maxPointers >= 3 && prevMax < 3) {
+                                // 3rd finger cancels any two-finger scroll/pinch state and switches category
+                                isScrolling = false
+                                lockedAxis = null
+                                scrollNotchRemainder = 0f
+                                smoothedVelNotchesPerSec = 0f
+                                if (twoFingerDecision == TwoFingerGestureDecision.PINCH || pinchActivatedInGesture) {
+                                  viewModel.onReleasePinchCtrlNow()
+                                }
+                                twoFingerDecision = TwoFingerGestureDecision.UNDECIDED
+                                pinchNotchRemainder = 0f
+                                pinchActivatedInGesture = false
+                                sharedMomentumJob.value?.cancel()
+                                sharedMomentumJob.value = null
+                                threeFingerNetDx = 0f
+                                threeFingerNetDy = 0f
+                                threeFingerSwipeFired = false
+                              }
                             }
                           }
-                          if (pressedChanges.size > maxPointers) {
-                            maxPointers = pressedChanges.size
+
+                          if (maxPointers == 1 && pressedChanges.size == 1) {
+                            val c = pressedChanges.first()
+                            lastSingleFingerPos = c.position
+                            if (isTapDragging && !dragHapticFired && maxTravelPx >= tapSlopPx) {
+                              dragHapticFired = true
+                              if (latestConnected) {
+                                performStrongHaptic(view)
+                              }
+                            }
+                            val delta = c.positionChange()
+                            if (delta != Offset.Zero) {
+                              c.consume()
+                              if (maxTravelPx >= tapSlopPx && !isDragging) {
+                                longPressJob?.cancel()
+                                longPressJob = null
+                              }
+                              val dtMs = (nowMs - lastSampleMs).coerceIn(1L, 100L)
+                              lastSampleMs = nowMs
+                              val distDp = delta.getDistance() / densityVal
+                              val speedDpPerSec = (distDp / dtMs.toFloat()) * 1000f
+                              val gain = TouchpadPointerMath.computeAccelerationGain(speedDpPerSec)
+                              val scale = (1.6f / densityVal) * gain
+                              bufferedDx += delta.x * scale
+                              bufferedDy += delta.y * scale
+                              flushMove(force = false)
+                            }
+                          } else if (maxPointers == 2 && pressedChanges.size == 2) {
                             longPressJob?.cancel()
                             longPressJob = null
-                            // Second finger down immediately cancels cursor movement & drag
                             bufferedDx = 0f
                             bufferedDy = 0f
                             remX = 0f
                             remY = 0f
-                            lastScrollSampleMs = nowMs
-                            if (isDragging) {
-                              isDragging = false
-                              if (latestConnected) {
-                                viewModel.onLeftButtonDown(false)
+
+                            val p0 = pressedChanges[0].position
+                            val p1 = pressedChanges[1].position
+                            val currentAvg = (p0 + p1) / 2f
+                            val currentSpread = (p0 - p1).getDistance()
+
+                            var sumDx = 0f
+                            var sumDy = 0f
+                            var anyMoved = false
+                            for (c in pressedChanges) {
+                              val delta = c.positionChange()
+                              if (delta != Offset.Zero) {
+                                anyMoved = true
+                                sumDx += delta.x
+                                sumDy += delta.y
+                                c.consume()
                               }
                             }
-                          }
-                        }
 
-                        if (maxPointers == 1 && pressedChanges.size == 1) {
-                          val c = pressedChanges.first()
-                          val delta = c.positionChange()
-                          if (delta != Offset.Zero) {
-                            c.consume()
-                            if (maxTravelPx >= tapSlopPx && !isDragging) {
-                              longPressJob?.cancel()
-                              longPressJob = null
-                            }
-                            val dtMs = (nowMs - lastSampleMs).coerceIn(1L, 100L)
-                            lastSampleMs = nowMs
-                            val distDp = delta.getDistance() / densityVal
-                            val speedDpPerSec = (distDp / dtMs.toFloat()) * 1000f
-                            val gain = TouchpadPointerMath.computeAccelerationGain(speedDpPerSec)
-                            val scale = (1.6f / densityVal) * gain
-                            bufferedDx += delta.x * scale
-                            bufferedDy += delta.y * scale
-                            flushMove(force = false)
-                          }
-                        } else if (pressedChanges.size >= 2) {
-                          longPressJob?.cancel()
-                          longPressJob = null
-                          bufferedDx = 0f
-                          bufferedDy = 0f
-                          remX = 0f
-                          remY = 0f
+                            if (anyMoved) {
+                              val avgDx = sumDx / 2f
+                              val avgDy = sumDy / 2f
+                              twoFingerNetDx += avgDx
+                              twoFingerNetDy += avgDy
 
-                          var sumDx = 0f
-                          var sumDy = 0f
-                          var anyMoved = false
-                          for (c in pressedChanges) {
-                            val delta = c.positionChange()
-                            if (delta != Offset.Zero) {
-                              anyMoved = true
-                              sumDx += delta.x
-                              sumDy += delta.y
-                              c.consume()
-                            }
-                          }
-
-                          if (anyMoved) {
-                            val count = pressedChanges.size.toFloat()
-                            val avgDx = sumDx / count
-                            val avgDy = sumDy / count
-                            twoFingerNetDx += avgDx
-                            twoFingerNetDy += avgDy
-
-                            val twoFingerDist = hypot(twoFingerNetDx, twoFingerNetDy)
-                            if (!isScrolling &&
-                              (twoFingerDist >= twoFingerSlopPx || maxTravelPx >= twoFingerSlopPx)
-                            ) {
-                              isScrolling = true
-                              lockedAxis =
-                                if (abs(twoFingerNetDy) >= abs(twoFingerNetDx)) {
-                                  ScrollAxis.VERTICAL
-                                } else {
-                                  ScrollAxis.HORIZONTAL
+                              if (twoFingerDecision == TwoFingerGestureDecision.UNDECIDED) {
+                                val avgDist = (currentAvg - twoFingerAnchorAvg).getDistance()
+                                val spreadDelta = abs(currentSpread - twoFingerAnchorSpread)
+                                val decision =
+                                  TouchpadPointerMath.classifyTwoFingerGesture(
+                                    avgDistancePx = avgDist,
+                                    spreadDeltaPx = spreadDelta,
+                                    thresholdPx = twoFingerSlopPx,
+                                  )
+                                when (decision) {
+                                  TwoFingerGestureDecision.PINCH -> {
+                                    twoFingerDecision = TwoFingerGestureDecision.PINCH
+                                    pinchActivatedInGesture = true
+                                    lastTwoFingerSpread = twoFingerAnchorSpread
+                                    lastPinchEmitNs = 0L
+                                  }
+                                  TwoFingerGestureDecision.SCROLL -> {
+                                    twoFingerDecision = TwoFingerGestureDecision.SCROLL
+                                    isScrolling = true
+                                    lockedAxis =
+                                      if (abs(twoFingerNetDy) >= abs(twoFingerNetDx)) {
+                                        ScrollAxis.VERTICAL
+                                      } else {
+                                        ScrollAxis.HORIZONTAL
+                                      }
+                                    lastScrollSampleMs = nowMs
+                                  }
+                                  TwoFingerGestureDecision.UNDECIDED -> Unit
                                 }
-                              lastScrollSampleMs = nowMs
+                              }
+
+                              if (twoFingerDecision == TwoFingerGestureDecision.PINCH) {
+                                val spreadStep = currentSpread - lastTwoFingerSpread
+                                lastTwoFingerSpread = currentSpread
+                                pinchNotchRemainder += spreadStep / pinchNotchPx
+                                flushPinch(force = false)
+                              } else if (twoFingerDecision == TwoFingerGestureDecision.SCROLL) {
+                                val axis = lockedAxis
+                                if (isScrolling && axis != null) {
+                                  val dtMs = (nowMs - lastScrollSampleMs).coerceIn(1L, 100L)
+                                  lastScrollSampleMs = nowMs
+                                  val rawDeltaPx =
+                                    if (axis == ScrollAxis.VERTICAL) avgDy else -avgDx
+                                  if (rawDeltaPx != 0f) {
+                                    val speedDpPerSec =
+                                      (abs(rawDeltaPx) / densityVal) / (dtMs / 1000f)
+                                    val gain = TouchpadPointerMath.computeScrollGain(speedDpPerSec)
+                                    val notchDelta = (rawDeltaPx / scrollNotchPx) * gain
+                                    scrollNotchRemainder += notchDelta
+
+                                    val instVel = notchDelta / (dtMs / 1000f)
+                                    smoothedVelNotchesPerSec =
+                                      smoothedVelNotchesPerSec * 0.65f + instVel * 0.35f
+                                    lastScrollVelMs = nowMs
+
+                                    flushScroll(axis = axis, force = false)
+                                  }
+                                }
+                              }
+                            }
+                          } else if (maxPointers >= 3 && pressedChanges.isNotEmpty()) {
+                            longPressJob?.cancel()
+                            longPressJob = null
+                            bufferedDx = 0f
+                            bufferedDy = 0f
+                            remX = 0f
+                            remY = 0f
+
+                            var sumDx = 0f
+                            var sumDy = 0f
+                            var anyMoved = false
+                            for (c in pressedChanges) {
+                              val delta = c.positionChange()
+                              if (delta != Offset.Zero) {
+                                anyMoved = true
+                                sumDx += delta.x
+                                sumDy += delta.y
+                                c.consume()
+                              }
                             }
 
-                            val axis = lockedAxis
-                            if (isScrolling && axis != null) {
-                              val dtMs = (nowMs - lastScrollSampleMs).coerceIn(1L, 100L)
-                              lastScrollSampleMs = nowMs
-                              val rawDeltaPx =
-                                if (axis == ScrollAxis.VERTICAL) avgDy else -avgDx
-                              if (rawDeltaPx != 0f) {
-                                val speedDpPerSec =
-                                  (abs(rawDeltaPx) / densityVal) / (dtMs / 1000f)
-                                val gain = TouchpadPointerMath.computeScrollGain(speedDpPerSec)
-                                val notchDelta = (rawDeltaPx / scrollNotchPx) * gain
-                                scrollNotchRemainder += notchDelta
-
-                                val instVel = notchDelta / (dtMs / 1000f)
-                                smoothedVelNotchesPerSec =
-                                  smoothedVelNotchesPerSec * 0.65f + instVel * 0.35f
-                                lastScrollVelMs = nowMs
-
-                                flushScroll(axis = axis, force = false)
+                            if (maxPointers == 3 && pressedChanges.size == 3 && anyMoved) {
+                              threeFingerNetDx += sumDx / 3f
+                              threeFingerNetDy += sumDy / 3f
+                              if (!threeFingerSwipeFired &&
+                                hypot(threeFingerNetDx, threeFingerNetDy) > threeFingerSwipePx
+                              ) {
+                                threeFingerSwipeFired = true
+                                when (
+                                  TouchpadPointerMath.classifyThreeFingerSwipe(
+                                    netDxPx = threeFingerNetDx,
+                                    netDyPx = threeFingerNetDy,
+                                    thresholdPx = threeFingerSwipePx,
+                                  )
+                                ) {
+                                  ThreeFingerSwipeAction.BACK -> {
+                                    if (latestConnected) {
+                                      viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_BACK)
+                                    }
+                                  }
+                                  ThreeFingerSwipeAction.FORWARD -> {
+                                    if (latestConnected) {
+                                      viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_FORWARD)
+                                    }
+                                  }
+                                  ThreeFingerSwipeAction.HOME -> {
+                                    if (latestConnected) {
+                                      viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_HOME)
+                                    }
+                                  }
+                                  ThreeFingerSwipeAction.NONE -> Unit
+                                }
                               }
                             }
                           }
-                        }
 
-                        // All fingers lifted
-                        if (gestureActive && pressedChanges.isEmpty()) {
-                          longPressJob?.cancel()
-                          longPressJob = null
+                          // All fingers lifted
+                          if (gestureActive && pressedChanges.isEmpty()) {
+                            longPressJob?.cancel()
+                            longPressJob = null
 
-                          val axis = lockedAxis
-                          if (maxPointers == 1) {
-                            flushMove(force = true)
-                          } else if (isScrolling && axis != null) {
-                            flushScroll(axis = axis, force = true)
-                            if (nowMs - lastScrollVelMs <= 100L) {
-                              launchScrollMomentum(axis, smoothedVelNotchesPerSec)
+                            when {
+                              maxPointers >= 3 -> {
+                                if (maxPointers == 3 &&
+                                  !threeFingerSwipeFired &&
+                                  nowMs - firstDownMs <= 250L &&
+                                  maxTravelPx < twoFingerSlopPx
+                                ) {
+                                  if (latestConnected) {
+                                    viewModel.onMiddleClick()
+                                    performStrongHaptic(view)
+                                  }
+                                }
+                              }
+                              maxPointers == 2 -> {
+                                val axis = lockedAxis
+                                if (twoFingerDecision == TwoFingerGestureDecision.PINCH) {
+                                  flushPinch(force = true)
+                                  viewModel.onPinchEnd()
+                                } else if (isScrolling && axis != null) {
+                                  flushScroll(axis = axis, force = true)
+                                  if (nowMs - lastScrollVelMs <= 100L) {
+                                    launchScrollMomentum(axis, smoothedVelNotchesPerSec)
+                                  }
+                                } else if (nowMs - firstDownMs <= 250L &&
+                                  maxTravelPx < twoFingerSlopPx
+                                ) {
+                                  if (latestConnected) {
+                                    viewModel.onRightClick()
+                                    performStrongHaptic(view)
+                                  }
+                                }
+                              }
+                              maxPointers == 1 -> {
+                                flushMove(force = true)
+                                if (isDragging) {
+                                  if (latestConnected) {
+                                    viewModel.onLeftButtonDown(false)
+                                  } else {
+                                    viewModel.onReleaseAllButtons()
+                                  }
+                                } else if (nowMs - firstDownMs <= 200L &&
+                                  maxTravelPx < tapSlopPx
+                                ) {
+                                  if (latestConnected) {
+                                    viewModel.onLeftClick()
+                                    performLightClickHaptic(view)
+                                  }
+                                  lastSingleTapUpMs = nowMs
+                                  lastSingleTapPos = lastSingleFingerPos
+                                }
+                              }
                             }
+                            resetState()
                           }
-
-                          if (isDragging) {
-                            if (latestConnected) {
-                              viewModel.onLeftButtonDown(false)
-                            } else {
-                              viewModel.onReleaseAllButtons()
-                            }
-                          } else if (maxPointers == 2 &&
-                            !isScrolling &&
-                            nowMs - firstDownMs <= 250L &&
-                            maxTravelPx < twoFingerSlopPx
-                          ) {
-                            if (latestConnected) {
-                              viewModel.onRightClick()
-                            }
-                          } else if (maxPointers == 1 &&
-                            nowMs - firstDownMs <= 200L &&
-                            maxTravelPx < tapSlopPx
-                          ) {
-                            if (latestConnected) {
-                              viewModel.onLeftClick()
-                            }
-                          }
-                          resetState()
                         }
                       }
+                    } finally {
+                      viewModel.onReleaseAllButtons()
+                      viewModel.onReleasePinchCtrlNow()
                     }
                   }
                   .testTag("bt_touchpad_surface"),
@@ -881,125 +1201,176 @@ fun TouchpadScreen(
               "Not connected - tap to connect"
           }
 
-        Surface(
-          shape = RoundedCornerShape(999.dp),
-          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.88f),
-          border = BorderStroke(1.dp, HairlineBorder),
+        Row(
           modifier =
             Modifier
               .align(Alignment.TopStart)
-              .padding(NexSpacing.md)
-              .minimumInteractiveComponentSize()
-              .clip(RoundedCornerShape(999.dp))
-              .clickable { viewModel.openConnectSheet() }
-              .testTag("bt_touchpad_status_pill"),
+              .fillMaxWidth()
+              .padding(start = NexSpacing.md, top = NexSpacing.md, end = 38.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
         ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.88f),
+            border = BorderStroke(1.dp, HairlineBorder),
+            modifier =
+              Modifier
+                .weight(1f, fill = false)
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(999.dp))
+                .clickable { viewModel.openConnectSheet() }
+                .testTag("bt_touchpad_status_pill"),
           ) {
-            Box(
-              modifier =
-                Modifier
-                  .size(8.dp)
-                  .clip(CircleShape)
-                  .background(dotColor),
-            )
-            Text(
-              text = statusLabel,
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSurface,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Box(
+                modifier =
+                  Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+              )
+              Text(
+                text = statusLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+
+          IconButton(
+            onClick = onOpenTutorial,
+            modifier =
+              Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("bt_touchpad_tutorial_button"),
+          ) {
+            Surface(
+              shape = CircleShape,
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.88f),
+              border = BorderStroke(1.dp, HairlineBorder),
+              modifier = Modifier.size(34.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                  contentDescription = "Open 3D Tutorial",
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
           }
         }
 
-        // Slim dark glass floating quick button dock at bottom
-        Surface(
-          shape = RoundedCornerShape(24.dp),
-          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.88f),
-          border = BorderStroke(1.dp, HairlineBorder),
+        // Bottom stack: slim dark glass quick button dock + (in KEYBOARD mode) special keys row directly above soft keyboard
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(6.dp),
           modifier =
             Modifier
               .align(Alignment.BottomCenter)
-              .padding(horizontal = NexSpacing.xs, vertical = NexSpacing.sm)
-              .widthIn(max = 420.dp)
               .fillMaxWidth()
-              .testTag("bt_touchpad_dock"),
+              .padding(horizontal = NexSpacing.xs, vertical = NexSpacing.xs),
         ) {
-          Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically,
+          Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.88f),
+            border = BorderStroke(1.dp, HairlineBorder),
+            modifier =
+              Modifier
+                .widthIn(max = 420.dp)
+                .fillMaxWidth()
+                .testTag("bt_touchpad_dock"),
           ) {
-            DockQuickButton(
-              icon = Icons.AutoMirrored.Rounded.ArrowBack,
-              contentDescription = "Back",
-              testTag = "bt_dock_back",
-              modifier = Modifier.weight(1f),
-              onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_BACK) },
-            )
-            DockQuickButton(
-              icon = Icons.Rounded.Home,
-              contentDescription = "Home/Exit",
-              testTag = "bt_dock_home",
-              modifier = Modifier.weight(1f),
-              onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_HOME) },
-            )
-            DockRepeatButton(
-              icon = Icons.AutoMirrored.Rounded.VolumeDown,
-              contentDescription = "Volume -",
-              testTag = "bt_dock_vol_down",
-              modifier = Modifier.weight(1f),
-              onStep = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_VOLUME_DOWN) },
-            )
-            DockRepeatButton(
-              icon = Icons.AutoMirrored.Rounded.VolumeUp,
-              contentDescription = "Volume +",
-              testTag = "bt_dock_vol_up",
-              modifier = Modifier.weight(1f),
-              onStep = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_VOLUME_UP) },
-            )
-            DockQuickButton(
-              icon = Icons.AutoMirrored.Rounded.VolumeOff,
-              contentDescription = "Mute",
-              testTag = "bt_dock_mute",
-              modifier = Modifier.weight(1f),
-              onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_MUTE) },
-            )
-            DockQuickButton(
-              icon = Icons.Rounded.PlayArrow,
-              contentDescription = "Play/Pause",
-              testTag = "bt_dock_play_pause",
-              modifier = Modifier.weight(1f),
-              onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_PLAY_PAUSE) },
-            )
-            DockQuickButton(
-              icon = Icons.Rounded.MoreHoriz,
-              contentDescription = "More",
-              testTag = "bt_dock_more",
-              modifier = Modifier.weight(1f),
-              onClick = { viewModel.openMoreSheet() },
-            )
-            DockQuickButton(
-              icon =
-                if (state.inputMode == TouchpadInputMode.TOUCHPAD) {
-                  Icons.Rounded.Keyboard
-                } else {
-                  Icons.Rounded.TouchApp
-                },
-              contentDescription =
-                if (state.inputMode == TouchpadInputMode.TOUCHPAD) {
-                  "Switch to Keyboard mode"
-                } else {
-                  "Switch to Touchpad mode"
-                },
-              active = state.inputMode == TouchpadInputMode.KEYBOARD,
-              testTag = "bt_touchpad_mode_toggle",
-              modifier = Modifier.weight(1f),
-              onClick = { viewModel.toggleInputMode() },
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+              horizontalArrangement = Arrangement.spacedBy(2.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              DockQuickButton(
+                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                contentDescription = "Back",
+                testTag = "bt_dock_back",
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_BACK) },
+              )
+              DockQuickButton(
+                icon = Icons.Rounded.Home,
+                contentDescription = "Home/Exit",
+                testTag = "bt_dock_home",
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_HOME) },
+              )
+              DockRepeatButton(
+                icon = Icons.AutoMirrored.Rounded.VolumeDown,
+                contentDescription = "Volume -",
+                testTag = "bt_dock_vol_down",
+                modifier = Modifier.weight(1f),
+                onStep = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_VOLUME_DOWN) },
+              )
+              DockRepeatButton(
+                icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                contentDescription = "Volume +",
+                testTag = "bt_dock_vol_up",
+                modifier = Modifier.weight(1f),
+                onStep = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_VOLUME_UP) },
+              )
+              DockQuickButton(
+                icon = Icons.AutoMirrored.Rounded.VolumeOff,
+                contentDescription = "Mute",
+                testTag = "bt_dock_mute",
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_MUTE) },
+              )
+              DockQuickButton(
+                icon = Icons.Rounded.PlayArrow,
+                contentDescription = "Play/Pause",
+                testTag = "bt_dock_play_pause",
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_PLAY_PAUSE) },
+              )
+              DockQuickButton(
+                icon = Icons.Rounded.MoreHoriz,
+                contentDescription = "More",
+                testTag = "bt_dock_more",
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.openMoreSheet() },
+              )
+              DockQuickButton(
+                icon =
+                  if (state.inputMode == TouchpadInputMode.TOUCHPAD) {
+                    Icons.Rounded.Keyboard
+                  } else {
+                    Icons.Rounded.TouchApp
+                  },
+                contentDescription =
+                  if (state.inputMode == TouchpadInputMode.TOUCHPAD) {
+                    "Switch to Keyboard mode"
+                  } else {
+                    "Switch to Touchpad mode"
+                  },
+                active = state.inputMode == TouchpadInputMode.KEYBOARD,
+                testTag = "bt_touchpad_mode_toggle",
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.toggleInputMode() },
+              )
+            }
+          }
+
+          if (state.inputMode == TouchpadInputMode.KEYBOARD) {
+            KeyboardSpecialKeysRow(
+              ctrlArmed = state.ctrlArmed,
+              altArmed = state.altArmed,
+              onToggleCtrl = { viewModel.toggleCtrlSticky() },
+              onToggleAlt = { viewModel.toggleAltSticky() },
+              onKeyPress = { keyCode -> viewModel.onKeyPress(keyCode) },
             )
           }
         }
@@ -1700,6 +2071,326 @@ private fun MoreSheetActionButton(
       )
     }
   }
+}
+
+@Composable
+private fun KeyboardSpecialKeysRow(
+  ctrlArmed: Boolean,
+  altArmed: Boolean,
+  onToggleCtrl: () -> Unit,
+  onToggleAlt: () -> Unit,
+  onKeyPress: (Byte) -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(16.dp),
+    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+    border = BorderStroke(1.dp, HairlineBorder),
+    modifier =
+      Modifier
+        .fillMaxWidth()
+        .focusProperties { canFocus = false }
+        .testTag("bt_keyboard_special_keys_row"),
+  ) {
+    Row(
+      modifier =
+        Modifier
+          .fillMaxWidth()
+          .horizontalScroll(rememberScrollState())
+          .padding(horizontal = 6.dp, vertical = 6.dp),
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      SpecialKeyTapChip(
+        label = "Esc",
+        contentDescription = "Escape",
+        testTag = "bt_key_esc",
+        onClick = { onKeyPress(HidKeyMap.KEY_ESC) },
+      )
+      SpecialKeyTapChip(
+        label = "Tab",
+        contentDescription = "Tab",
+        testTag = "bt_key_tab",
+        onClick = { onKeyPress(HidKeyMap.KEY_TAB) },
+      )
+      SpecialKeyToggleChip(
+        label = "Ctrl",
+        contentDescription = "Control modifier",
+        testTag = "bt_key_ctrl",
+        armed = ctrlArmed,
+        onClick = onToggleCtrl,
+      )
+      SpecialKeyToggleChip(
+        label = "Alt",
+        contentDescription = "Alt modifier",
+        testTag = "bt_key_alt",
+        armed = altArmed,
+        onClick = onToggleAlt,
+      )
+      SpecialKeyRepeatIconChip(
+        icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+        contentDescription = "Left arrow",
+        testTag = "bt_key_left",
+        onStep = { onKeyPress(HidKeyMap.KEY_LEFT_ARROW) },
+      )
+      SpecialKeyRepeatIconChip(
+        icon = Icons.Rounded.KeyboardArrowUp,
+        contentDescription = "Up arrow",
+        testTag = "bt_key_up",
+        onStep = { onKeyPress(HidKeyMap.KEY_UP_ARROW) },
+      )
+      SpecialKeyRepeatIconChip(
+        icon = Icons.Rounded.KeyboardArrowDown,
+        contentDescription = "Down arrow",
+        testTag = "bt_key_down",
+        onStep = { onKeyPress(HidKeyMap.KEY_DOWN_ARROW) },
+      )
+      SpecialKeyRepeatIconChip(
+        icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+        contentDescription = "Right arrow",
+        testTag = "bt_key_right",
+        onStep = { onKeyPress(HidKeyMap.KEY_RIGHT_ARROW) },
+      )
+      SpecialKeyTapChip(
+        label = "Del",
+        contentDescription = "Delete",
+        testTag = "bt_key_del",
+        onClick = { onKeyPress(HidKeyMap.KEY_DELETE) },
+      )
+      SpecialKeyTapChip(
+        label = "Home",
+        contentDescription = "Home key",
+        testTag = "bt_key_home",
+        onClick = { onKeyPress(HidKeyMap.KEY_HOME) },
+      )
+      SpecialKeyTapChip(
+        label = "End",
+        contentDescription = "End key",
+        testTag = "bt_key_end",
+        onClick = { onKeyPress(HidKeyMap.KEY_END) },
+      )
+      SpecialKeyTapChip(
+        label = "PgUp",
+        contentDescription = "Page Up",
+        testTag = "bt_key_pgup",
+        onClick = { onKeyPress(HidKeyMap.KEY_PAGE_UP) },
+      )
+      SpecialKeyTapChip(
+        label = "PgDn",
+        contentDescription = "Page Down",
+        testTag = "bt_key_pgdn",
+        onClick = { onKeyPress(HidKeyMap.KEY_PAGE_DOWN) },
+      )
+    }
+  }
+}
+
+@Composable
+private fun SpecialKeyTapChip(
+  label: String,
+  contentDescription: String,
+  testTag: String,
+  onClick: () -> Unit,
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val pressed by interactionSource.collectIsPressedAsState()
+  val scale by
+    animateFloatAsState(
+      targetValue = if (pressed) 0.90f else 1f,
+      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+      label = "spec_key_scale",
+    )
+  val bgColor by
+    animateColorAsState(
+      targetValue =
+        if (pressed) MaterialTheme.colorScheme.primaryContainer
+        else MaterialTheme.colorScheme.surface,
+      label = "spec_key_bg",
+    )
+
+  Surface(
+    onClick = onClick,
+    interactionSource = interactionSource,
+    shape = RoundedCornerShape(10.dp),
+    color = bgColor,
+    border = BorderStroke(1.dp, HairlineBorder),
+    modifier =
+      Modifier
+        .height(34.dp)
+        .widthIn(min = 44.dp)
+        .scale(scale)
+        .focusProperties { canFocus = false }
+        .testTag(testTag),
+  ) {
+    Box(
+      contentAlignment = Alignment.Center,
+      modifier = Modifier.padding(horizontal = 10.dp),
+    ) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        color =
+          if (pressed) MaterialTheme.colorScheme.primary
+          else MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+      )
+    }
+  }
+}
+
+@Composable
+private fun SpecialKeyToggleChip(
+  label: String,
+  contentDescription: String,
+  testTag: String,
+  armed: Boolean,
+  onClick: () -> Unit,
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val pressed by interactionSource.collectIsPressedAsState()
+  val scale by
+    animateFloatAsState(
+      targetValue = if (pressed) 0.90f else 1f,
+      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+      label = "spec_toggle_scale",
+    )
+  val bgColor by
+    animateColorAsState(
+      targetValue =
+        when {
+          armed -> MaterialTheme.colorScheme.primaryContainer
+          pressed -> MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+          else -> MaterialTheme.colorScheme.surface
+        },
+      label = "spec_toggle_bg",
+    )
+  val borderColor =
+    if (armed) MaterialTheme.colorScheme.primary else HairlineBorder
+
+  Surface(
+    onClick = onClick,
+    interactionSource = interactionSource,
+    shape = RoundedCornerShape(10.dp),
+    color = bgColor,
+    border = BorderStroke(1.dp, borderColor),
+    modifier =
+      Modifier
+        .height(34.dp)
+        .widthIn(min = 44.dp)
+        .scale(scale)
+        .focusProperties { canFocus = false }
+        .testTag(testTag),
+  ) {
+    Box(
+      contentAlignment = Alignment.Center,
+      modifier = Modifier.padding(horizontal = 10.dp),
+    ) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        color =
+          if (armed || pressed) MaterialTheme.colorScheme.primary
+          else MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+      )
+    }
+  }
+}
+
+@Composable
+private fun SpecialKeyRepeatIconChip(
+  icon: ImageVector,
+  contentDescription: String,
+  testTag: String,
+  onStep: () -> Unit,
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val pressed by interactionSource.collectIsPressedAsState()
+  val latestOnStep by rememberUpdatedState(onStep)
+  var longRepeatTriggered by remember { mutableStateOf(false) }
+
+  LaunchedEffect(interactionSource) {
+    var holding = false
+    interactionSource.interactions.collect { interaction ->
+      when (interaction) {
+        is PressInteraction.Press -> {
+          longRepeatTriggered = false
+          holding = true
+          delay(400L)
+          if (holding) {
+            longRepeatTriggered = true
+            while (holding) {
+              latestOnStep()
+              delay(83L)
+            }
+          }
+        }
+        is PressInteraction.Release,
+        is PressInteraction.Cancel -> {
+          holding = false
+        }
+      }
+    }
+  }
+
+  val scale by
+    animateFloatAsState(
+      targetValue = if (pressed) 0.90f else 1f,
+      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+      label = "spec_arrow_scale",
+    )
+  val bgColor by
+    animateColorAsState(
+      targetValue =
+        if (pressed) MaterialTheme.colorScheme.primaryContainer
+        else MaterialTheme.colorScheme.surface,
+      label = "spec_arrow_bg",
+    )
+
+  Surface(
+    onClick = {
+      if (longRepeatTriggered) {
+        longRepeatTriggered = false
+        return@Surface
+      }
+      latestOnStep()
+    },
+    interactionSource = interactionSource,
+    shape = RoundedCornerShape(10.dp),
+    color = bgColor,
+    border = BorderStroke(1.dp, HairlineBorder),
+    modifier =
+      Modifier
+        .height(34.dp)
+        .width(42.dp)
+        .scale(scale)
+        .focusProperties { canFocus = false }
+        .testTag(testTag),
+  ) {
+    Box(contentAlignment = Alignment.Center) {
+      Icon(
+        imageVector = icon,
+        contentDescription = contentDescription,
+        tint =
+          if (pressed) MaterialTheme.colorScheme.primary
+          else MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.size(18.dp),
+      )
+    }
+  }
+}
+
+private fun performLightClickHaptic(view: View) {
+  val constant =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      HapticFeedbackConstants.CONFIRM
+    } else {
+      HapticFeedbackConstants.KEYBOARD_TAP
+    }
+  view.performHapticFeedback(constant)
+}
+
+private fun performStrongHaptic(view: View) {
+  view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
 }
 
 private tailrec fun Context.findActivity(): Activity? =

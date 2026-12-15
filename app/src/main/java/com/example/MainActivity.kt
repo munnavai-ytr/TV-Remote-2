@@ -26,10 +26,23 @@ import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 
 @AndroidEntryPoint
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), com.example.nexremote.bluetoothhid.HardwareVolumeKeyHost {
   @Inject lateinit var settingsRepository: SettingsRepository
   @Inject lateinit var autoReconnectCoordinator: AutoReconnectCoordinator
   @Inject lateinit var bluetoothHidManager: BluetoothHidManager
+
+  private var volumeKeyInterceptor: ((android.view.KeyEvent) -> Boolean)? = null
+
+  override fun setVolumeKeyInterceptor(handler: ((android.view.KeyEvent) -> Boolean)?) {
+    volumeKeyInterceptor = handler
+  }
+
+  override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+    if (volumeKeyInterceptor?.invoke(event) == true) {
+      return true
+    }
+    return super.dispatchKeyEvent(event)
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)

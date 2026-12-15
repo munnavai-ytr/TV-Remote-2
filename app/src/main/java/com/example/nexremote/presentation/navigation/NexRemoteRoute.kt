@@ -46,4 +46,8 @@ sealed interface NexRemoteRoute {
   @Serializable
   @SerialName("bluetooth_touchpad")
   data object BluetoothTouchpad : NexRemoteRoute
+
+  @Serializable
+  @SerialName("tutorial")
+  data object Tutorial : NexRemoteRoute
 }

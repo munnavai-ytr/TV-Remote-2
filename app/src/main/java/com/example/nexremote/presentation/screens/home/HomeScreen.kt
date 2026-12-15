@@ -21,6 +21,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Lan
@@ -88,6 +90,7 @@ fun HomeScreen(
     onOpenDiagnostics(h, n)
   },
   onNavigateToBluetoothTouchpad: () -> Unit = {},
+  onNavigateToTutorial: () -> Unit = {},
   modifier: Modifier = Modifier,
   viewModel: HomeViewModel = hiltViewModel(),
 ) {
@@ -295,6 +298,47 @@ fun HomeScreen(
             )
             Spacer(modifier = Modifier.width(NexSpacing.sm))
             Text("Bluetooth Touchpad")
+          }
+        }
+      }
+
+      item {
+        HairlineSurfaceCard(
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .clickable { onNavigateToTutorial() }
+              .testTag("home_tutorial_card"),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(NexSpacing.md),
+          ) {
+            Surface(
+              shape = MaterialTheme.shapes.small,
+              color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+              modifier = Modifier.size(40.dp),
+            ) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(8.dp),
+              )
+            }
+            Text(
+              text = "কীভাবে ব্যবহার করবেন — ৩D টিউটোরিয়াল",
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onSurface,
+              modifier = Modifier.weight(1f),
+            )
+            Icon(
+              imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+              contentDescription = "Open 3D Tutorial",
+              tint = MaterialTheme.colorScheme.primary,
+            )
           }
         }
       }
