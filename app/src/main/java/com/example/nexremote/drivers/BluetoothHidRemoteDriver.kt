@@ -236,8 +236,8 @@ class BluetoothHidRemoteDriver @Inject constructor(
           longPressRepeatJob =
             scope.launch {
               while (bluetoothHidManager.connectionState.value == HidConnectionState.CONNECTED) {
-                bluetoothHidManager.sendConsumerKey(consumerUsage)
-                delay(125L)
+                bluetoothHidManager.sendConsumerRepeatStep(consumerUsage)
+                delay(200L)
               }
             }
         }

@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -32,9 +33,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 enum class HidConnectionState {
   DISCONNECTED,
@@ -95,15 +95,22 @@ class BluetoothHidManager @Inject constructor(
   @Volatile private var btReceiverRegistered = false
   @Volatile private var reportDispatcher: ExecutorCoroutineDispatcher? = null
   @Volatile private var reportScope: CoroutineScope? = null
-  @Volatile private var heldMouseButtons: Int = HidDescriptors.MOUSE_BUTTON_NONE
+  @Volatile private var senderLoopJob: Job? = null
   private val mouseButtonGeneration = AtomicLong(0L)
-  private val mouseActionMutex = Mutex()
   @Volatile private var pinchCtrlHeld: Boolean = false
   @Volatile private var pinchCtrlReleaseJob: Job? = null
   @Volatile private var pendingConnectAddress: String? = null
   @Volatile private var queuedConnectAddress: String? = null
   @Volatile private var userInitiatedDisconnect: Boolean = false
   @Volatile private var reconnectJob: Job? = null
+
+  private val pipeline =
+    HidReportPipeline(
+      clockMs = { SystemClock.elapsedRealtime() },
+      isConnected = { _connectionState.value == HidConnectionState.CONNECTED },
+      sendReport = { reportId, data -> sendReportSync(reportId, data) },
+      delayFn = { ms -> delay(ms) },
+    )
 
   private val _isUserDisconnected = MutableStateFlow(false)
   val isUserDisconnected: StateFlow<Boolean> = _isUserDisconnected.asStateFlow()
@@ -253,6 +260,8 @@ class BluetoothHidManager @Inject constructor(
     reconnectJob = null
     pinchCtrlReleaseJob?.cancel()
     pinchCtrlReleaseJob = null
+    senderLoopJob?.cancel()
+    senderLoopJob = null
     stopConnectedForegroundService()
     unregisterBluetoothReceiverSafely()
     releaseHeldInputsSync()
@@ -301,78 +310,89 @@ class BluetoothHidManager @Inject constructor(
     reconnectJob = null
     pinchCtrlReleaseJob?.cancel()
     pinchCtrlReleaseJob = null
-    releaseHeldInputsSync()
-    stopConnectedForegroundService()
-    sessionP?.disconnectActive()
+    pinchCtrlHeld = false
+    mouseButtonGeneration.incrementAndGet()
+    val scope = reportScope
+    if (scope != null && _connectionState.value == HidConnectionState.CONNECTED) {
+      pipeline.requestAllZeroReset()
+      scope.launch {
+        pipeline.flushAllZeroReportsNow()
+        stopConnectedForegroundService()
+        sessionP?.disconnectActive()
+      }
+    } else {
+      pipeline.clearAllStateOnly()
+      stopConnectedForegroundService()
+      sessionP?.disconnectActive()
+    }
   }
 
-  fun sendMouseMove(dx: Int, dy: Int, buttons: Int = heldMouseButtons) {
+  fun releaseAllInputs() {
+    mouseButtonGeneration.incrementAndGet()
+    pinchCtrlReleaseJob?.cancel()
+    pinchCtrlReleaseJob = null
+    pinchCtrlHeld = false
+    pipeline.requestAllZeroReset()
+    if (_connectionState.value == HidConnectionState.CONNECTED) {
+      reportScope?.launch {
+        pipeline.flushAllZeroReportsNow()
+      }
+    } else {
+      pipeline.clearAllStateOnly()
+    }
+  }
+
+  fun isConsumerTapInFlight(): Boolean = pipeline.isConsumerTapInFlight()
+
+  fun isKeyboardTapInFlight(): Boolean = pipeline.isKeyboardTapInFlight()
+
+  fun sendMouseMove(dx: Int, dy: Int) {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
     if (dx == 0 && dy == 0) return
-    val scope = reportScope ?: return
-    val chunks = HidDescriptors.splitDeltaChunks(dx, dy)
-    scope.launch {
-      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      for ((stepX, stepY) in chunks) {
-        sendMouseReportInternal(buttons = buttons, dx = stepX, dy = stepY, wheel = 0)
-      }
-    }
+    ensureReportScope()
+    pipeline.accumulateMouseMove(dx, dy)
   }
 
   fun sendMouseScroll(wheelDelta: Int, panDelta: Int = 0) {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
     if (wheelDelta == 0 && panDelta == 0) return
-    val scope = reportScope ?: return
-    scope.launch {
-      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      var remWheel = wheelDelta
-      var remPan = panDelta
-      while (remWheel != 0 || remPan != 0) {
-        val stepWheel = remWheel.coerceIn(-127, 127)
-        val stepPan = remPan.coerceIn(-127, 127)
-        sendMouseReportInternal(
-          buttons = heldMouseButtons,
-          dx = 0,
-          dy = 0,
-          wheel = stepWheel,
-          pan = stepPan,
-        )
-        remWheel -= stepWheel
-        remPan -= stepPan
-      }
-    }
+    ensureReportScope()
+    pipeline.accumulateScroll(wheelDelta, panDelta)
   }
 
   fun sendPinchZoom(wheelDelta: Int) {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
     if (wheelDelta == 0) return
+    ensureReportScope()
     pinchCtrlReleaseJob?.cancel()
     pinchCtrlReleaseJob = null
-    val scope = reportScope ?: return
-    scope.launch {
-      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      if (!pinchCtrlHeld) {
-        pinchCtrlHeld = true
-        sendKeyboardReportInternal(HidDescriptors.keyboardReport(HidKeyMap.MOD_LEFT_CTRL, 0x00))
-      }
-      var remWheel = wheelDelta
-      while (remWheel != 0) {
-        val stepWheel = remWheel.coerceIn(-127, 127)
-        sendMouseReportInternal(
-          buttons = heldMouseButtons,
-          dx = 0,
-          dy = 0,
-          wheel = stepWheel,
-          pan = 0,
+    if (!pinchCtrlHeld) {
+      pinchCtrlHeld = true
+      pipeline.enqueue(
+        QueuedHidEvent(
+          kind = HidChannelKind.KEYBOARD,
+          reportId = HidDescriptors.REPORT_ID_KEYBOARD,
+          data = HidDescriptors.keyboardReport(HidKeyMap.MOD_LEFT_CTRL, 0x00),
+          isRelease = false,
+          holdAfterPressMs = 0L,
+          userHolding = true,
+          keyboardModifier = HidKeyMap.MOD_LEFT_CTRL,
+          keyboardKey = 0x00,
         )
-        remWheel -= stepWheel
-      }
+      )
+    } else {
+      pipeline.setKeyboardUserHolding(true)
     }
+    pipeline.accumulateScroll(
+      wheel = wheelDelta.coerceIn(-ScrollTuning.PINCH_MAX_NOTCHES_PER_REPORT, ScrollTuning.PINCH_MAX_NOTCHES_PER_REPORT),
+      pan = 0,
+    )
   }
 
   fun schedulePinchCtrlRelease(delayMs: Long = 150L) {
     pinchCtrlReleaseJob?.cancel()
     if (!pinchCtrlHeld) return
+    pipeline.setKeyboardUserHolding(false)
     val scope = reportScope ?: run {
       pinchCtrlHeld = false
       return
@@ -383,7 +403,14 @@ class BluetoothHidManager @Inject constructor(
         if (pinchCtrlHeld) {
           pinchCtrlHeld = false
           if (_connectionState.value == HidConnectionState.CONNECTED) {
-            sendKeyboardReportInternal(HidDescriptors.emptyKeyboardReport())
+            pipeline.enqueue(
+              QueuedHidEvent(
+                kind = HidChannelKind.KEYBOARD,
+                reportId = HidDescriptors.REPORT_ID_KEYBOARD,
+                data = HidDescriptors.emptyKeyboardReport(),
+                isRelease = true,
+              )
+            )
           }
         }
       }
@@ -394,231 +421,313 @@ class BluetoothHidManager @Inject constructor(
     pinchCtrlReleaseJob = null
     if (!pinchCtrlHeld) return
     pinchCtrlHeld = false
-    if (_connectionState.value != HidConnectionState.CONNECTED) return
-    val scope = reportScope ?: return
-    scope.launch {
-      if (_connectionState.value == HidConnectionState.CONNECTED) {
-        sendKeyboardReportInternal(HidDescriptors.emptyKeyboardReport())
-      }
+    if (_connectionState.value != HidConnectionState.CONNECTED) {
+      pipeline.setKeyboardUserHolding(false)
+      return
     }
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.KEYBOARD,
+        reportId = HidDescriptors.REPORT_ID_KEYBOARD,
+        data = HidDescriptors.emptyKeyboardReport(),
+        isRelease = true,
+      )
+    )
   }
 
   fun setLeftButtonDown(down: Boolean) {
-    val gen = if (down) mouseButtonGeneration.get() else -1L
     if (_connectionState.value != HidConnectionState.CONNECTED) {
       if (!down) {
         mouseButtonGeneration.incrementAndGet()
-        heldMouseButtons = heldMouseButtons and HidDescriptors.MOUSE_BUTTON_LEFT.inv()
+        pipeline.requestAllZeroReset()
+        pipeline.clearAllStateOnly()
       }
       return
     }
-    val scope = reportScope ?: return
-    scope.launch {
-      mouseActionMutex.withLock {
-        if (down && gen != mouseButtonGeneration.get()) return@withLock
-        val newButtons =
-          if (down) heldMouseButtons or HidDescriptors.MOUSE_BUTTON_LEFT
-          else heldMouseButtons and HidDescriptors.MOUSE_BUTTON_LEFT.inv()
-        heldMouseButtons = newButtons
-        if (_connectionState.value == HidConnectionState.CONNECTED) {
-          sendMouseReportInternal(buttons = newButtons, dx = 0, dy = 0, wheel = 0)
-          if (down) {
-            delay(10L)
-          }
-        }
-      }
+    ensureReportScope()
+    if (down) {
+      pipeline.enqueue(
+        QueuedHidEvent(
+          kind = HidChannelKind.MOUSE_BUTTON,
+          reportId = HidDescriptors.REPORT_ID_MOUSE,
+          data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_LEFT, 0, 0, 0, 0),
+          isRelease = false,
+          holdAfterPressMs = 0L,
+          userHolding = true,
+          mouseButtons = HidDescriptors.MOUSE_BUTTON_LEFT,
+        )
+      )
+    } else {
+      mouseButtonGeneration.incrementAndGet()
+      pipeline.enqueue(
+        QueuedHidEvent(
+          kind = HidChannelKind.MOUSE_BUTTON,
+          reportId = HidDescriptors.REPORT_ID_MOUSE,
+          data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_NONE, 0, 0, 0, 0),
+          isRelease = true,
+          mouseButtons = HidDescriptors.MOUSE_BUTTON_NONE,
+        )
+      )
     }
   }
 
   fun releaseAllMouseButtons() {
     mouseButtonGeneration.incrementAndGet()
-    val wasHeld = heldMouseButtons != HidDescriptors.MOUSE_BUTTON_NONE
-    heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
-    if (_connectionState.value != HidConnectionState.CONNECTED) return
-    val scope = reportScope ?: return
+    val wasHeld = pipeline.activeMouseButtons != HidDescriptors.MOUSE_BUTTON_NONE
+    if (_connectionState.value != HidConnectionState.CONNECTED) {
+      pipeline.clearAllStateOnly()
+      return
+    }
     if (wasHeld) {
-      scope.launch {
-        mouseActionMutex.withLock {
-          heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
-          if (_connectionState.value == HidConnectionState.CONNECTED) {
-            sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_NONE, dx = 0, dy = 0, wheel = 0)
-          }
-        }
-      }
+      ensureReportScope()
+      pipeline.enqueue(
+        QueuedHidEvent(
+          kind = HidChannelKind.MOUSE_BUTTON,
+          reportId = HidDescriptors.REPORT_ID_MOUSE,
+          data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_NONE, 0, 0, 0, 0),
+          isRelease = true,
+          mouseButtons = HidDescriptors.MOUSE_BUTTON_NONE,
+        )
+      )
     }
   }
 
   fun sendLeftClick() {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
-    val gen = mouseButtonGeneration.get()
-    val scope = reportScope ?: return
-    scope.launch {
-      mouseActionMutex.withLock {
-        if (_connectionState.value != HidConnectionState.CONNECTED) return@withLock
-        if (gen != mouseButtonGeneration.get()) return@withLock
-        sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_LEFT, dx = 0, dy = 0, wheel = 0)
-        delay(15L)
-        sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_NONE, dx = 0, dy = 0, wheel = 0)
-        delay(8L)
-      }
-    }
+    ensureReportScope()
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.MOUSE_BUTTON,
+        reportId = HidDescriptors.REPORT_ID_MOUSE,
+        data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_LEFT, 0, 0, 0, 0),
+        isRelease = false,
+        holdAfterPressMs = HidReportPipeline.HOLD_MOUSE_CLICK_MS,
+        userHolding = false,
+        mouseButtons = HidDescriptors.MOUSE_BUTTON_LEFT,
+      )
+    )
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.MOUSE_BUTTON,
+        reportId = HidDescriptors.REPORT_ID_MOUSE,
+        data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_NONE, 0, 0, 0, 0),
+        isRelease = true,
+        mouseButtons = HidDescriptors.MOUSE_BUTTON_NONE,
+      )
+    )
   }
 
   fun sendRightClick() {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
-    val scope = reportScope ?: return
-    scope.launch {
-      mouseActionMutex.withLock {
-        if (_connectionState.value != HidConnectionState.CONNECTED) return@withLock
-        sendMouseReportInternal(buttons = HidDescriptors.MOUSE_BUTTON_RIGHT, dx = 0, dy = 0, wheel = 0)
-        delay(15L)
-        sendMouseReportInternal(buttons = heldMouseButtons, dx = 0, dy = 0, wheel = 0)
-      }
-    }
+    ensureReportScope()
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.MOUSE_BUTTON,
+        reportId = HidDescriptors.REPORT_ID_MOUSE,
+        data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_RIGHT, 0, 0, 0, 0),
+        isRelease = false,
+        holdAfterPressMs = HidReportPipeline.HOLD_MOUSE_CLICK_MS,
+        userHolding = false,
+        mouseButtons = HidDescriptors.MOUSE_BUTTON_RIGHT,
+      )
+    )
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.MOUSE_BUTTON,
+        reportId = HidDescriptors.REPORT_ID_MOUSE,
+        data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_NONE, 0, 0, 0, 0),
+        isRelease = true,
+        mouseButtons = HidDescriptors.MOUSE_BUTTON_NONE,
+      )
+    )
   }
 
   fun sendMiddleClick() {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
-    val scope = reportScope ?: return
-    scope.launch {
-      mouseActionMutex.withLock {
-        if (_connectionState.value != HidConnectionState.CONNECTED) return@withLock
-        sendMouseReportInternal(
-          buttons = heldMouseButtons or HidDescriptors.MOUSE_BUTTON_MIDDLE,
-          dx = 0,
-          dy = 0,
-          wheel = 0,
-        )
-        delay(15L)
-        sendMouseReportInternal(buttons = heldMouseButtons, dx = 0, dy = 0, wheel = 0)
-      }
-    }
+    ensureReportScope()
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.MOUSE_BUTTON,
+        reportId = HidDescriptors.REPORT_ID_MOUSE,
+        data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_MIDDLE, 0, 0, 0, 0),
+        isRelease = false,
+        holdAfterPressMs = HidReportPipeline.HOLD_MOUSE_CLICK_MS,
+        userHolding = false,
+        mouseButtons = HidDescriptors.MOUSE_BUTTON_MIDDLE,
+      )
+    )
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.MOUSE_BUTTON,
+        reportId = HidDescriptors.REPORT_ID_MOUSE,
+        data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_NONE, 0, 0, 0, 0),
+        isRelease = true,
+        mouseButtons = HidDescriptors.MOUSE_BUTTON_NONE,
+      )
+    )
   }
 
   fun sendKeyPress(modifier: Byte, keyCode: Byte) {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
-    val scope = reportScope ?: return
-    scope.launch {
-      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      sendKeyboardReportInternal(HidDescriptors.keyboardReport(modifier, keyCode))
-      delay(10L)
-      sendKeyboardReportInternal(HidDescriptors.emptyKeyboardReport())
-    }
+    ensureReportScope()
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.KEYBOARD,
+        reportId = HidDescriptors.REPORT_ID_KEYBOARD,
+        data = HidDescriptors.keyboardReport(modifier, keyCode),
+        isRelease = false,
+        holdAfterPressMs = HidReportPipeline.HOLD_KEYBOARD_MS,
+        userHolding = false,
+        keyboardModifier = modifier,
+        keyboardKey = keyCode,
+      )
+    )
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.KEYBOARD,
+        reportId = HidDescriptors.REPORT_ID_KEYBOARD,
+        data = HidDescriptors.emptyKeyboardReport(),
+        isRelease = true,
+      )
+    )
+  }
+
+  fun sendKeyRepeatStep(modifier: Byte, keyCode: Byte) {
+    if (_connectionState.value != HidConnectionState.CONNECTED) return
+    if (pipeline.isKeyboardTapInFlight()) return
+    sendKeyPress(modifier, keyCode)
   }
 
   fun sendKeyDown(modifier: Byte, keyCode: Byte) {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
-    val scope = reportScope ?: return
-    scope.launch {
-      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      sendKeyboardReportInternal(HidDescriptors.keyboardReport(modifier, keyCode))
-    }
+    ensureReportScope()
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.KEYBOARD,
+        reportId = HidDescriptors.REPORT_ID_KEYBOARD,
+        data = HidDescriptors.keyboardReport(modifier, keyCode),
+        isRelease = false,
+        holdAfterPressMs = 0L,
+        userHolding = true,
+        keyboardModifier = modifier,
+        keyboardKey = keyCode,
+      )
+    )
   }
 
   fun sendKeyRelease() {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
-    val scope = reportScope ?: return
-    scope.launch {
-      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      sendKeyboardReportInternal(HidDescriptors.emptyKeyboardReport())
-    }
+    ensureReportScope()
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.KEYBOARD,
+        reportId = HidDescriptors.REPORT_ID_KEYBOARD,
+        data = HidDescriptors.emptyKeyboardReport(),
+        isRelease = true,
+      )
+    )
   }
 
   fun sendConsumerKey(usageId: Int) {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
-    val scope = reportScope ?: return
-    scope.launch {
-      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      sendConsumerReportInternal(HidDescriptors.consumerReport(usageId))
-      delay(40L)
-      sendConsumerReportInternal(HidDescriptors.emptyConsumerReport())
-    }
+    ensureReportScope()
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.CONSUMER,
+        reportId = HidDescriptors.REPORT_ID_CONSUMER,
+        data = HidDescriptors.consumerReport(usageId),
+        isRelease = false,
+        holdAfterPressMs = HidReportPipeline.HOLD_CONSUMER_MS,
+        userHolding = false,
+        consumerUsage = usageId,
+      )
+    )
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.CONSUMER,
+        reportId = HidDescriptors.REPORT_ID_CONSUMER,
+        data = HidDescriptors.emptyConsumerReport(),
+        isRelease = true,
+      )
+    )
+  }
+
+  fun sendConsumerRepeatStep(usageId: Int) {
+    if (_connectionState.value != HidConnectionState.CONNECTED) return
+    if (pipeline.isConsumerTapInFlight()) return
+    sendConsumerKey(usageId)
   }
 
   fun sendPowerDown() {
     if (_connectionState.value != HidConnectionState.CONNECTED) return
-    val scope = reportScope ?: return
-    scope.launch {
-      if (_connectionState.value != HidConnectionState.CONNECTED) return@launch
-      sendSystemControlReportInternal(
-        HidDescriptors.systemControlReport(HidDescriptors.SYSTEM_CONTROL_POWER_DOWN)
+    ensureReportScope()
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.SYSTEM_CONTROL,
+        reportId = HidDescriptors.REPORT_ID_SYSTEM_CONTROL,
+        data = HidDescriptors.systemControlReport(HidDescriptors.SYSTEM_CONTROL_POWER_DOWN),
+        isRelease = false,
+        holdAfterPressMs = HidReportPipeline.HOLD_SYSTEM_POWER_MS,
+        userHolding = false,
+        systemControlBits = HidDescriptors.SYSTEM_CONTROL_POWER_DOWN,
       )
-      delay(150L)
-      sendSystemControlReportInternal(
-        HidDescriptors.systemControlReport(HidDescriptors.SYSTEM_CONTROL_NONE)
+    )
+    pipeline.enqueue(
+      QueuedHidEvent(
+        kind = HidChannelKind.SYSTEM_CONTROL,
+        reportId = HidDescriptors.REPORT_ID_SYSTEM_CONTROL,
+        data = HidDescriptors.systemControlReport(HidDescriptors.SYSTEM_CONTROL_NONE),
+        isRelease = true,
+        systemControlBits = HidDescriptors.SYSTEM_CONTROL_NONE,
       )
-    }
-  }
-
-  private fun sendMouseReportInternal(
-    buttons: Int,
-    dx: Int,
-    dy: Int,
-    wheel: Int,
-    pan: Int = 0,
-  ) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
-    sessionP?.sendReport(
-      reportId = HidDescriptors.REPORT_ID_MOUSE,
-      data = HidDescriptors.mouseReport(buttons, dx, dy, wheel, pan),
     )
   }
 
-  private fun sendKeyboardReportInternal(data: ByteArray) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
-    sessionP?.sendReport(
-      reportId = HidDescriptors.REPORT_ID_KEYBOARD,
-      data = data,
-    )
-  }
-
-  private fun sendConsumerReportInternal(data: ByteArray) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
-    sessionP?.sendReport(
-      reportId = HidDescriptors.REPORT_ID_CONSUMER,
-      data = data,
-    )
-  }
-
-  private fun sendSystemControlReportInternal(data: ByteArray) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
-    sessionP?.sendReport(
-      reportId = HidDescriptors.REPORT_ID_SYSTEM_CONTROL,
-      data = data,
-    )
+  private fun sendReportSync(reportId: Int, data: ByteArray): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+    return sessionP?.sendReport(reportId = reportId, data = data) ?: false
   }
 
   private fun releaseHeldInputsSync() {
     mouseButtonGeneration.incrementAndGet()
-    if (heldMouseButtons != HidDescriptors.MOUSE_BUTTON_NONE) {
-      heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-        _connectionState.value == HidConnectionState.CONNECTED
-      ) {
-        sessionP?.sendReport(
-          reportId = HidDescriptors.REPORT_ID_MOUSE,
-          data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_NONE, 0, 0, 0, 0),
-        )
-      }
+    pinchCtrlHeld = false
+    pipeline.requestAllZeroReset()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+      _connectionState.value == HidConnectionState.CONNECTED
+    ) {
+      sessionP?.sendReport(
+        reportId = HidDescriptors.REPORT_ID_KEYBOARD,
+        data = HidDescriptors.emptyKeyboardReport(),
+      )
+      sessionP?.sendReport(
+        reportId = HidDescriptors.REPORT_ID_MOUSE,
+        data = HidDescriptors.mouseReport(HidDescriptors.MOUSE_BUTTON_NONE, 0, 0, 0, 0),
+      )
+      sessionP?.sendReport(
+        reportId = HidDescriptors.REPORT_ID_CONSUMER,
+        data = HidDescriptors.emptyConsumerReport(),
+      )
+      sessionP?.sendReport(
+        reportId = HidDescriptors.REPORT_ID_SYSTEM_CONTROL,
+        data = HidDescriptors.systemControlReport(HidDescriptors.SYSTEM_CONTROL_NONE),
+      )
     }
-    if (pinchCtrlHeld) {
-      pinchCtrlHeld = false
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-        _connectionState.value == HidConnectionState.CONNECTED
-      ) {
-        sessionP?.sendReport(
-          reportId = HidDescriptors.REPORT_ID_KEYBOARD,
-          data = HidDescriptors.emptyKeyboardReport(),
-        )
-      }
-    }
+    pipeline.clearAllStateOnly()
   }
 
   private fun ensureReportScope() {
     if (reportScope == null) {
       val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
       reportDispatcher = dispatcher
-      reportScope = CoroutineScope(SupervisorJob() + dispatcher)
+      val scope = CoroutineScope(SupervisorJob() + dispatcher)
+      reportScope = scope
+      senderLoopJob =
+        scope.launch {
+          while (isActive) {
+            pipeline.processTick()
+            delay(HidReportPipeline.TICK_INTERVAL_MS)
+          }
+        }
     }
   }
 
@@ -628,10 +737,10 @@ class BluetoothHidManager @Inject constructor(
     }
     sessionP = null
     mouseButtonGeneration.incrementAndGet()
-    heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
     pinchCtrlReleaseJob?.cancel()
     pinchCtrlReleaseJob = null
     pinchCtrlHeld = false
+    pipeline.clearAllStateOnly()
     pendingConnectAddress = null
     _registered.value = false
     _connectionState.value = HidConnectionState.DISCONNECTED
@@ -732,10 +841,10 @@ class BluetoothHidManager @Inject constructor(
           _registered.value = registered
           if (!registered) {
             mouseButtonGeneration.incrementAndGet()
-            heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
             pinchCtrlReleaseJob?.cancel()
             pinchCtrlReleaseJob = null
             pinchCtrlHeld = false
+            pipeline.clearAllStateOnly()
             activeHostDevice = null
             _connectionState.value = HidConnectionState.DISCONNECTED
             _connectedDeviceName.value = null
@@ -801,10 +910,10 @@ class BluetoothHidManager @Inject constructor(
                   (addr == pendingConnectAddress || addr == previousActiveAddr)
               if (previousActiveAddr == addr || activeHostDevice == null) {
                 mouseButtonGeneration.incrementAndGet()
-                heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
                 pinchCtrlReleaseJob?.cancel()
                 pinchCtrlReleaseJob = null
                 pinchCtrlHeld = false
+                pipeline.clearAllStateOnly()
                 activeHostDevice = null
                 _connectionState.value = HidConnectionState.DISCONNECTED
                 _connectedDeviceName.value = null
@@ -846,7 +955,7 @@ class BluetoothHidManager @Inject constructor(
             val report =
               when (id.toInt()) {
                 HidDescriptors.REPORT_ID_MOUSE ->
-                  HidDescriptors.mouseReport(heldMouseButtons, 0, 0, 0, 0)
+                  HidDescriptors.mouseReport(pipeline.activeMouseButtons, 0, 0, 0, 0)
                 HidDescriptors.REPORT_ID_CONSUMER ->
                   HidDescriptors.emptyConsumerReport()
                 HidDescriptors.REPORT_ID_SYSTEM_CONTROL ->
@@ -889,10 +998,10 @@ class BluetoothHidManager @Inject constructor(
         override fun onVirtualCableUnplug(device: BluetoothDevice?) {
           if (closed) return
           mouseButtonGeneration.incrementAndGet()
-          heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
           pinchCtrlReleaseJob?.cancel()
           pinchCtrlReleaseJob = null
           pinchCtrlHeld = false
+          pipeline.clearAllStateOnly()
           val unpluggedAddr = device?.address ?: activeHostDevice?.address
           if (device == null || activeHostDevice?.address == device.address) {
             activeHostDevice = null
@@ -940,10 +1049,10 @@ class BluetoothHidManager @Inject constructor(
           hidDevice = null
           activeHostDevice = null
           mouseButtonGeneration.incrementAndGet()
-          heldMouseButtons = HidDescriptors.MOUSE_BUTTON_NONE
           pinchCtrlReleaseJob?.cancel()
           pinchCtrlReleaseJob = null
           pinchCtrlHeld = false
+          pipeline.clearAllStateOnly()
           _registered.value = false
           _connectionState.value = HidConnectionState.DISCONNECTED
           _connectedDeviceName.value = null
@@ -1028,6 +1137,8 @@ class BluetoothHidManager @Inject constructor(
         .putString(KEY_LAST_DEVICE_NAME, displayName)
         .apply()
       startConnectedForegroundService(displayName)
+      // Send all-zero reports for all 4 report IDs right after connection is (re)established
+      releaseAllInputs()
     }
 
     @SuppressLint("MissingPermission")
@@ -1044,15 +1155,17 @@ class BluetoothHidManager @Inject constructor(
     }
 
     @SuppressLint("MissingPermission")
-    fun sendReport(reportId: Int, data: ByteArray) {
-      val hid = hidDevice ?: return
-      val target = activeHostDevice ?: return
-      if (closed) return
-      try {
+    fun sendReport(reportId: Int, data: ByteArray): Boolean {
+      val hid = hidDevice ?: return false
+      val target = activeHostDevice ?: return false
+      if (closed) return false
+      return try {
         hid.sendReport(target, reportId, data)
       } catch (se: SecurityException) {
         _errorMessage.value = "Bluetooth permission is required to send input."
+        false
       } catch (_: Throwable) {
+        false
       }
     }
 

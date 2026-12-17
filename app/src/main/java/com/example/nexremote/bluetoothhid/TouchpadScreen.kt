@@ -201,6 +201,11 @@ fun TouchpadScreen(
           }
           Lifecycle.Event.ON_PAUSE -> {
             isForeground = false
+            viewModel.onScreenPaused()
+          }
+          Lifecycle.Event.ON_STOP -> {
+            isForeground = false
+            viewModel.onReleaseAllInputs()
           }
           else -> Unit
         }
@@ -208,6 +213,7 @@ fun TouchpadScreen(
     lifecycleOwner.lifecycle.addObserver(observer)
     onDispose {
       isForeground = false
+      viewModel.onScreenPaused()
       lifecycleOwner.lifecycle.removeObserver(observer)
     }
   }
@@ -217,8 +223,17 @@ fun TouchpadScreen(
   val activeVolumeKeyCode = remember { mutableStateOf<Int?>(null) }
   val latestForeground by rememberUpdatedState(isForeground)
 
+  fun cancelHardwareVolumeRepeat() {
+    activeVolumeKeyCode.value = null
+    volumeRepeatJob.value?.cancel()
+    volumeRepeatJob.value = null
+  }
+
   fun handleHardwareVolumeEvent(keyEvent: KeyEvent): Boolean {
-    if (!latestForeground) return false
+    if (!latestForeground) {
+      cancelHardwareVolumeRepeat()
+      return false
+    }
     val usage =
       when (keyEvent.keyCode) {
         KeyEvent.KEYCODE_VOLUME_UP -> HidDescriptors.CONSUMER_USAGE_VOLUME_UP
@@ -227,6 +242,10 @@ fun TouchpadScreen(
       }
     when (keyEvent.action) {
       KeyEvent.ACTION_DOWN -> {
+        if (keyEvent.isCanceled) {
+          cancelHardwareVolumeRepeat()
+          return true
+        }
         if (keyEvent.repeatCount == 0 && activeVolumeKeyCode.value != keyEvent.keyCode) {
           activeVolumeKeyCode.value = keyEvent.keyCode
           volumeRepeatJob.value?.cancel()
@@ -234,9 +253,9 @@ fun TouchpadScreen(
           volumeRepeatJob.value =
             scope.launch {
               delay(400L)
-              while (isActive) {
-                viewModel.onConsumerKey(usage)
-                delay(125L)
+              while (isActive && latestForeground) {
+                viewModel.onConsumerRepeatStep(usage)
+                delay(200L)
               }
             }
         }
@@ -244,11 +263,14 @@ fun TouchpadScreen(
       }
       KeyEvent.ACTION_UP -> {
         if (activeVolumeKeyCode.value == keyEvent.keyCode || keyEvent.isCanceled) {
-          activeVolumeKeyCode.value = null
-          volumeRepeatJob.value?.cancel()
-          volumeRepeatJob.value = null
+          cancelHardwareVolumeRepeat()
         }
         return true
+      }
+      else -> {
+        if (keyEvent.isCanceled) {
+          cancelHardwareVolumeRepeat()
+        }
       }
     }
     return true
@@ -259,24 +281,19 @@ fun TouchpadScreen(
     if (isForeground) {
       volumeHost?.setVolumeKeyInterceptor { keyEvent -> handleHardwareVolumeEvent(keyEvent) }
     } else {
-      activeVolumeKeyCode.value = null
-      volumeRepeatJob.value?.cancel()
-      volumeRepeatJob.value = null
+      cancelHardwareVolumeRepeat()
       volumeHost?.setVolumeKeyInterceptor(null)
     }
     onDispose {
-      activeVolumeKeyCode.value = null
-      volumeRepeatJob.value?.cancel()
-      volumeRepeatJob.value = null
+      cancelHardwareVolumeRepeat()
       volumeHost?.setVolumeKeyInterceptor(null)
     }
   }
 
-  // Ensure any held mouse button or pinch Ctrl modifier is released if switching to KEYBOARD mode
+  // Ensure any held inputs or pinch Ctrl modifier are released if switching modes
   LaunchedEffect(state.inputMode) {
     if (state.inputMode != TouchpadInputMode.TOUCHPAD) {
-      viewModel.onReleaseAllButtons()
-      viewModel.onReleasePinchCtrlNow()
+      viewModel.onReleaseAllInputs()
     }
   }
 
@@ -509,8 +526,8 @@ fun TouchpadScreen(
         val twoFingerSlopPx = with(density) { 12.dp.toPx() }
         val tapDragWindowPx = with(density) { 40.dp.toPx() }
         val threeFingerSwipePx = with(density) { 48.dp.toPx() }
-        val pinchNotchPx = with(density) { 16.dp.toPx() }
-        val scrollNotchPx = with(density) { 10.dp.toPx() }
+        val pinchNotchPx = with(density) { ScrollTuning.PINCH_NOTCH_DISTANCE_DP.dp.toPx() }
+        val scrollNotchPx = with(density) { ScrollTuning.NOTCH_DISTANCE_DP.dp.toPx() }
         val densityVal = density.density.coerceAtLeast(1f)
 
         val sharedMomentumJob = remember { mutableStateOf<Job?>(null) }
@@ -518,31 +535,66 @@ fun TouchpadScreen(
           onDispose {
             sharedMomentumJob.value?.cancel()
             sharedMomentumJob.value = null
-            viewModel.onReleaseAllButtons()
-            viewModel.onReleasePinchCtrlNow()
+            viewModel.onReleaseAllInputs()
           }
         }
 
         fun launchScrollMomentum(axis: ScrollAxis, initialVelNotchesPerSec: Float) {
           sharedMomentumJob.value?.cancel()
-          if (abs(initialVelNotchesPerSec) < 5f) return
+          if (abs(initialVelNotchesPerSec) <= ScrollTuning.MOMENTUM_MIN_START_SPEED_NOTCHES_PER_SEC) {
+            return
+          }
           sharedMomentumJob.value =
             scope.launch {
-              var vel = initialVelNotchesPerSec
+              var vel =
+                initialVelNotchesPerSec.coerceIn(
+                  -ScrollTuning.MOMENTUM_MAX_INITIAL_SPEED_NOTCHES_PER_SEC,
+                  ScrollTuning.MOMENTUM_MAX_INITIAL_SPEED_NOTCHES_PER_SEC,
+                )
               var accum = 0f
-              while (isActive && abs(vel) >= 1.0f && latestConnected) {
-                delay(16L)
-                accum += vel * 0.016f
-                val notches = accum.toInt()
-                if (notches != 0) {
-                  accum -= notches
-                  if (axis == ScrollAxis.VERTICAL) {
-                    viewModel.onMouseScroll(wheelDelta = notches, panDelta = 0)
-                  } else {
-                    viewModel.onMouseScroll(wheelDelta = 0, panDelta = notches)
+              var totalNotchesSent = 0
+              var lastMomentumEmitMs = 0L
+              while (
+                isActive &&
+                  abs(vel) >= ScrollTuning.MOMENTUM_STOP_SPEED_NOTCHES_PER_SEC &&
+                  totalNotchesSent < ScrollTuning.MOMENTUM_MAX_TOTAL_NOTCHES &&
+                  latestConnected &&
+                  latestForeground
+              ) {
+                delay(ScrollTuning.MOMENTUM_FRAME_INTERVAL_MS)
+                accum += vel * (ScrollTuning.MOMENTUM_FRAME_INTERVAL_MS / 1000f)
+                val nowMs = System.currentTimeMillis()
+                val intervalElapsed =
+                  lastMomentumEmitMs == 0L ||
+                    (nowMs - lastMomentumEmitMs) >= ScrollTuning.MIN_REPORT_INTERVAL_MS
+                if (intervalElapsed) {
+                  val rawNotches = accum.toInt()
+                  val remainingBudget = ScrollTuning.MOMENTUM_MAX_TOTAL_NOTCHES - totalNotchesSent
+                  if (rawNotches != 0 && remainingBudget > 0) {
+                    val capped =
+                      rawNotches.coerceIn(
+                        -ScrollTuning.MAX_NOTCHES_PER_REPORT,
+                        ScrollTuning.MAX_NOTCHES_PER_REPORT,
+                      )
+                    val step =
+                      if (abs(capped) > remainingBudget) {
+                        if (capped > 0) remainingBudget else -remainingBudget
+                      } else {
+                        capped
+                      }
+                    if (step != 0) {
+                      accum = (accum - step).coerceIn(-0.99f, 0.99f)
+                      totalNotchesSent += abs(step)
+                      lastMomentumEmitMs = nowMs
+                      if (axis == ScrollAxis.VERTICAL) {
+                        viewModel.onMouseScroll(wheelDelta = step, panDelta = 0)
+                      } else {
+                        viewModel.onMouseScroll(wheelDelta = 0, panDelta = step)
+                      }
+                    }
                   }
                 }
-                vel *= 0.92f
+                vel *= ScrollTuning.MOMENTUM_DECAY_PER_FRAME
               }
             }
         }
@@ -651,7 +703,7 @@ fun TouchpadScreen(
 
                         fun flushMove(force: Boolean) {
                           val nowNs = System.nanoTime()
-                          if (!force && nowNs - lastEmitNs < 10_000_000L) return
+                          if (!force && nowNs - lastEmitNs < 16_000_000L) return
                           remX += bufferedDx
                           remY += bufferedDy
                           bufferedDx = 0f
@@ -668,10 +720,21 @@ fun TouchpadScreen(
 
                         fun flushScroll(axis: ScrollAxis, force: Boolean) {
                           val nowNs = System.nanoTime()
-                          if (!force && nowNs - lastScrollEmitNs < 16_000_000L) return
-                          val notches = scrollNotchRemainder.toInt()
+                          val minIntervalNs = ScrollTuning.MIN_REPORT_INTERVAL_MS * 1_000_000L
+                          if (lastScrollEmitNs > 0L && nowNs - lastScrollEmitNs < minIntervalNs) {
+                            return
+                          }
+                          if (!force && abs(scrollNotchRemainder) < 1f) return
+                          val notches =
+                            scrollNotchRemainder
+                              .toInt()
+                              .coerceIn(
+                                -ScrollTuning.MAX_NOTCHES_PER_REPORT,
+                                ScrollTuning.MAX_NOTCHES_PER_REPORT,
+                              )
                           if (notches != 0) {
-                            scrollNotchRemainder -= notches
+                            scrollNotchRemainder =
+                              (scrollNotchRemainder - notches).coerceIn(-0.99f, 0.99f)
                             lastScrollEmitNs = nowNs
                             if (latestConnected) {
                               if (axis == ScrollAxis.VERTICAL) {
@@ -685,10 +748,21 @@ fun TouchpadScreen(
 
                         fun flushPinch(force: Boolean) {
                           val nowNs = System.nanoTime()
-                          if (!force && nowNs - lastPinchEmitNs < 16_000_000L) return
-                          val notches = pinchNotchRemainder.toInt()
+                          val minIntervalNs = ScrollTuning.PINCH_MIN_REPORT_INTERVAL_MS * 1_000_000L
+                          if (lastPinchEmitNs > 0L && nowNs - lastPinchEmitNs < minIntervalNs) {
+                            return
+                          }
+                          if (!force && abs(pinchNotchRemainder) < 1f) return
+                          val notches =
+                            pinchNotchRemainder
+                              .toInt()
+                              .coerceIn(
+                                -ScrollTuning.PINCH_MAX_NOTCHES_PER_REPORT,
+                                ScrollTuning.PINCH_MAX_NOTCHES_PER_REPORT,
+                              )
                           if (notches != 0) {
-                            pinchNotchRemainder -= notches
+                            pinchNotchRemainder =
+                              (pinchNotchRemainder - notches).coerceIn(-0.99f, 0.99f)
                             lastPinchEmitNs = nowNs
                             if (latestConnected) {
                               viewModel.onPinchZoom(wheelDelta = notches)
@@ -701,6 +775,12 @@ fun TouchpadScreen(
                           val changes = event.changes
                           val pressedChanges = changes.filter { it.pressed }
                           val nowMs = System.currentTimeMillis()
+
+                          if (gestureActive && (!latestForeground || changes.isEmpty())) {
+                            viewModel.onReleaseAllInputs()
+                            resetState()
+                            continue
+                          }
 
                           if (!gestureActive && pressedChanges.isNotEmpty()) {
                             sharedMomentumJob.value?.cancel()
@@ -1071,8 +1151,7 @@ fun TouchpadScreen(
                         }
                       }
                     } finally {
-                      viewModel.onReleaseAllButtons()
-                      viewModel.onReleasePinchCtrlNow()
+                      viewModel.onReleaseAllInputs()
                     }
                   }
                   .guideTarget(GuideTargets.TOUCHPAD_SURFACE)
@@ -1099,71 +1178,91 @@ fun TouchpadScreen(
                   .pointerInput(state.inputMode, isConnected) {
                     if (latestInputMode != TouchpadInputMode.TOUCHPAD) return@pointerInput
 
-                    awaitPointerEventScope {
-                      var stripActive = false
-                      var notchRemainder = 0f
-                      var lastSampleMs = 0L
-                      var lastEmitNs = 0L
-                      var smoothedVel = 0f
-                      var lastVelMs = 0L
+                    try {
+                      awaitPointerEventScope {
+                        var stripActive = false
+                        var notchRemainder = 0f
+                        var lastSampleMs = 0L
+                        var lastEmitNs = 0L
+                        var smoothedVel = 0f
+                        var lastVelMs = 0L
 
-                      fun flushStripScroll(force: Boolean) {
-                        val nowNs = System.nanoTime()
-                        if (!force && nowNs - lastEmitNs < 16_000_000L) return
-                        val notches = notchRemainder.toInt()
-                        if (notches != 0) {
-                          notchRemainder -= notches
-                          lastEmitNs = nowNs
-                          if (latestConnected) {
-                            viewModel.onMouseScroll(wheelDelta = notches, panDelta = 0)
+                        fun flushStripScroll(force: Boolean) {
+                          val nowNs = System.nanoTime()
+                          val minIntervalNs = ScrollTuning.MIN_REPORT_INTERVAL_MS * 1_000_000L
+                          if (lastEmitNs > 0L && nowNs - lastEmitNs < minIntervalNs) return
+                          if (!force && abs(notchRemainder) < 1f) return
+                          val notches =
+                            notchRemainder
+                              .toInt()
+                              .coerceIn(
+                                -ScrollTuning.MAX_NOTCHES_PER_REPORT,
+                                ScrollTuning.MAX_NOTCHES_PER_REPORT,
+                              )
+                          if (notches != 0) {
+                            notchRemainder = (notchRemainder - notches).coerceIn(-0.99f, 0.99f)
+                            lastEmitNs = nowNs
+                            if (latestConnected) {
+                              viewModel.onMouseScroll(wheelDelta = notches, panDelta = 0)
+                            }
                           }
                         }
-                      }
 
-                      while (true) {
-                        val event = awaitPointerEvent()
-                        val pressedChanges = event.changes.filter { it.pressed }
-                        val nowMs = System.currentTimeMillis()
+                        while (true) {
+                          val event = awaitPointerEvent()
+                          val pressedChanges = event.changes.filter { it.pressed }
+                          val nowMs = System.currentTimeMillis()
 
-                        if (!stripActive && pressedChanges.isNotEmpty()) {
-                          sharedMomentumJob.value?.cancel()
-                          sharedMomentumJob.value = null
-                          stripActive = true
-                          notchRemainder = 0f
-                          lastSampleMs = nowMs
-                          lastEmitNs = 0L
-                          smoothedVel = 0f
-                          lastVelMs = nowMs
-                        }
+                          if (stripActive && (!latestForeground || event.changes.isEmpty())) {
+                            stripActive = false
+                            notchRemainder = 0f
+                            smoothedVel = 0f
+                            viewModel.onReleaseAllInputs()
+                            continue
+                          }
 
-                        if (stripActive && pressedChanges.isNotEmpty()) {
-                          val primary = pressedChanges.first()
-                          val dy = primary.positionChange().y
-                          pressedChanges.forEach { it.consume() }
-                          if (dy != 0f) {
-                            val dtMs = (nowMs - lastSampleMs).coerceIn(1L, 100L)
+                          if (!stripActive && pressedChanges.isNotEmpty()) {
+                            sharedMomentumJob.value?.cancel()
+                            sharedMomentumJob.value = null
+                            stripActive = true
+                            notchRemainder = 0f
                             lastSampleMs = nowMs
-                            val speedDpPerSec = (abs(dy) / densityVal) / (dtMs / 1000f)
-                            val gain = TouchpadPointerMath.computeScrollGain(speedDpPerSec)
-                            val notchDelta = (dy / scrollNotchPx) * gain
-                            notchRemainder += notchDelta
-                            val instVel = notchDelta / (dtMs / 1000f)
-                            smoothedVel = smoothedVel * 0.65f + instVel * 0.35f
+                            lastEmitNs = 0L
+                            smoothedVel = 0f
                             lastVelMs = nowMs
-                            flushStripScroll(force = false)
                           }
-                        }
 
-                        if (stripActive && pressedChanges.isEmpty()) {
-                          flushStripScroll(force = true)
-                          if (nowMs - lastVelMs <= 100L) {
-                            launchScrollMomentum(ScrollAxis.VERTICAL, smoothedVel)
+                          if (stripActive && pressedChanges.isNotEmpty()) {
+                            val primary = pressedChanges.first()
+                            val dy = primary.positionChange().y
+                            pressedChanges.forEach { it.consume() }
+                            if (dy != 0f) {
+                              val dtMs = (nowMs - lastSampleMs).coerceIn(1L, 100L)
+                              lastSampleMs = nowMs
+                              val speedDpPerSec = (abs(dy) / densityVal) / (dtMs / 1000f)
+                              val gain = TouchpadPointerMath.computeScrollGain(speedDpPerSec)
+                              val notchDelta = (dy / scrollNotchPx) * gain
+                              notchRemainder += notchDelta
+                              val instVel = notchDelta / (dtMs / 1000f)
+                              smoothedVel = smoothedVel * 0.65f + instVel * 0.35f
+                              lastVelMs = nowMs
+                              flushStripScroll(force = false)
+                            }
                           }
-                          stripActive = false
-                          notchRemainder = 0f
-                          smoothedVel = 0f
+
+                          if (stripActive && pressedChanges.isEmpty()) {
+                            flushStripScroll(force = true)
+                            if (nowMs - lastVelMs <= 100L) {
+                              launchScrollMomentum(ScrollAxis.VERTICAL, smoothedVel)
+                            }
+                            stripActive = false
+                            notchRemainder = 0f
+                            smoothedVel = 0f
+                          }
                         }
                       }
+                    } finally {
+                      viewModel.onReleaseAllInputs()
                     }
                   }
                   .guideTarget(GuideTargets.TOUCHPAD_SCROLL_STRIP)
@@ -1318,15 +1417,23 @@ fun TouchpadScreen(
                 icon = Icons.AutoMirrored.Rounded.VolumeDown,
                 contentDescription = "Volume -",
                 testTag = "bt_dock_vol_down",
+                isForeground = isForeground,
                 modifier = Modifier.weight(1f).guideTarget(GuideTargets.TOUCHPAD_DOCK_VOL_DOWN),
                 onStep = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_VOLUME_DOWN) },
+                onRepeatStep = {
+                  viewModel.onConsumerRepeatStep(HidDescriptors.CONSUMER_USAGE_VOLUME_DOWN)
+                },
               )
               DockRepeatButton(
                 icon = Icons.AutoMirrored.Rounded.VolumeUp,
                 contentDescription = "Volume +",
                 testTag = "bt_dock_vol_up",
+                isForeground = isForeground,
                 modifier = Modifier.weight(1f).guideTarget(GuideTargets.TOUCHPAD_DOCK_VOL_UP),
                 onStep = { viewModel.onConsumerKey(HidDescriptors.CONSUMER_USAGE_VOLUME_UP) },
+                onRepeatStep = {
+                  viewModel.onConsumerRepeatStep(HidDescriptors.CONSUMER_USAGE_VOLUME_UP)
+                },
               )
               DockQuickButton(
                 icon = Icons.AutoMirrored.Rounded.VolumeOff,
@@ -1374,9 +1481,11 @@ fun TouchpadScreen(
             KeyboardSpecialKeysRow(
               ctrlArmed = state.ctrlArmed,
               altArmed = state.altArmed,
+              isForeground = isForeground,
               onToggleCtrl = { viewModel.toggleCtrlSticky() },
               onToggleAlt = { viewModel.toggleAltSticky() },
               onKeyPress = { keyCode -> viewModel.onKeyPress(keyCode) },
+              onKeyRepeatStep = { keyCode -> viewModel.onKeyRepeatStep(keyCode) },
             )
           }
         }
@@ -1409,6 +1518,7 @@ fun TouchpadScreen(
             icon = Icons.Rounded.KeyboardArrowUp,
             contentDescription = "Up",
             testTag = "bt_more_dpad_up",
+            isForeground = isForeground,
             onTap = { viewModel.onKeyPress(HidKeyMap.KEY_UP_ARROW) },
             onHoldStart = { viewModel.onDpadKeyDown(HidKeyMap.KEY_UP_ARROW) },
             onHoldEnd = { viewModel.onDpadKeyUp() },
@@ -1421,6 +1531,7 @@ fun TouchpadScreen(
               icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
               contentDescription = "Left",
               testTag = "bt_more_dpad_left",
+              isForeground = isForeground,
               onTap = { viewModel.onKeyPress(HidKeyMap.KEY_LEFT_ARROW) },
               onHoldStart = { viewModel.onDpadKeyDown(HidKeyMap.KEY_LEFT_ARROW) },
               onHoldEnd = { viewModel.onDpadKeyUp() },
@@ -1441,6 +1552,7 @@ fun TouchpadScreen(
               icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
               contentDescription = "Right",
               testTag = "bt_more_dpad_right",
+              isForeground = isForeground,
               onTap = { viewModel.onKeyPress(HidKeyMap.KEY_RIGHT_ARROW) },
               onHoldStart = { viewModel.onDpadKeyDown(HidKeyMap.KEY_RIGHT_ARROW) },
               onHoldEnd = { viewModel.onDpadKeyUp() },
@@ -1450,6 +1562,7 @@ fun TouchpadScreen(
             icon = Icons.Rounded.KeyboardArrowDown,
             contentDescription = "Down",
             testTag = "bt_more_dpad_down",
+            isForeground = isForeground,
             onTap = { viewModel.onKeyPress(HidKeyMap.KEY_DOWN_ARROW) },
             onHoldStart = { viewModel.onDpadKeyDown(HidKeyMap.KEY_DOWN_ARROW) },
             onHoldEnd = { viewModel.onDpadKeyUp() },
@@ -1811,33 +1924,60 @@ private fun DockRepeatButton(
   icon: ImageVector,
   contentDescription: String,
   testTag: String,
+  isForeground: Boolean,
   onStep: () -> Unit,
+  onRepeatStep: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val interactionSource = remember { MutableInteractionSource() }
   val pressed by interactionSource.collectIsPressedAsState()
   val latestOnStep by rememberUpdatedState(onStep)
+  val latestOnRepeatStep by rememberUpdatedState(onRepeatStep)
+  val latestForeground by rememberUpdatedState(isForeground)
   var longRepeatTriggered by remember { mutableStateOf(false) }
+  val repeatScope = rememberCoroutineScope()
+  val repeatJobRef = remember { mutableStateOf<Job?>(null) }
+
+  LaunchedEffect(isForeground) {
+    if (!isForeground) {
+      repeatJobRef.value?.cancel()
+      repeatJobRef.value = null
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      repeatJobRef.value?.cancel()
+      repeatJobRef.value = null
+    }
+  }
 
   LaunchedEffect(interactionSource) {
-    var holding = false
     interactionSource.interactions.collect { interaction ->
       when (interaction) {
         is PressInteraction.Press -> {
           longRepeatTriggered = false
-          holding = true
-          delay(400L)
-          if (holding) {
-            longRepeatTriggered = true
-            while (holding) {
-              latestOnStep()
-              delay(125L)
+          repeatJobRef.value?.cancel()
+          repeatJobRef.value =
+            repeatScope.launch {
+              delay(400L)
+              if (isActive && latestForeground) {
+                longRepeatTriggered = true
+                while (isActive && latestForeground) {
+                  latestOnRepeatStep()
+                  delay(200L)
+                }
+              }
             }
-          }
         }
-        is PressInteraction.Release,
+        is PressInteraction.Release -> {
+          repeatJobRef.value?.cancel()
+          repeatJobRef.value = null
+        }
         is PressInteraction.Cancel -> {
-          holding = false
+          repeatJobRef.value?.cancel()
+          repeatJobRef.value = null
+          longRepeatTriggered = false
         }
       }
     }
@@ -1893,6 +2033,7 @@ private fun MoreSheetDpadArrow(
   icon: ImageVector,
   contentDescription: String,
   testTag: String,
+  isForeground: Boolean,
   onTap: () -> Unit,
   onHoldStart: () -> Unit,
   onHoldEnd: () -> Unit,
@@ -1902,26 +2043,57 @@ private fun MoreSheetDpadArrow(
   val latestTap by rememberUpdatedState(onTap)
   val latestHoldStart by rememberUpdatedState(onHoldStart)
   val latestHoldEnd by rememberUpdatedState(onHoldEnd)
+  val latestForeground by rememberUpdatedState(isForeground)
   var longPressTriggered by remember { mutableStateOf(false) }
+  val holdScope = rememberCoroutineScope()
+  val holdJobRef = remember { mutableStateOf<Job?>(null) }
+
+  LaunchedEffect(isForeground) {
+    if (!isForeground) {
+      holdJobRef.value?.cancel()
+      holdJobRef.value = null
+      if (longPressTriggered) {
+        longPressTriggered = false
+        latestHoldEnd()
+      }
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      holdJobRef.value?.cancel()
+      holdJobRef.value = null
+      if (longPressTriggered) {
+        longPressTriggered = false
+        latestHoldEnd()
+      }
+    }
+  }
 
   LaunchedEffect(interactionSource) {
-    var holding = false
     interactionSource.interactions.collect { interaction ->
       when (interaction) {
         is PressInteraction.Press -> {
           longPressTriggered = false
-          holding = true
-          delay(250L)
-          if (holding) {
-            longPressTriggered = true
-            latestHoldStart()
-          }
+          holdJobRef.value?.cancel()
+          holdJobRef.value =
+            holdScope.launch {
+              delay(400L)
+              if (isActive && latestForeground) {
+                longPressTriggered = true
+                latestHoldStart()
+              }
+            }
         }
         is PressInteraction.Release,
         is PressInteraction.Cancel -> {
-          holding = false
+          holdJobRef.value?.cancel()
+          holdJobRef.value = null
           if (longPressTriggered) {
             latestHoldEnd()
+          }
+          if (interaction is PressInteraction.Cancel) {
+            longPressTriggered = false
           }
         }
       }
@@ -2083,9 +2255,11 @@ private fun MoreSheetActionButton(
 private fun KeyboardSpecialKeysRow(
   ctrlArmed: Boolean,
   altArmed: Boolean,
+  isForeground: Boolean,
   onToggleCtrl: () -> Unit,
   onToggleAlt: () -> Unit,
   onKeyPress: (Byte) -> Unit,
+  onKeyRepeatStep: (Byte) -> Unit,
 ) {
   Surface(
     shape = RoundedCornerShape(16.dp),
@@ -2136,25 +2310,33 @@ private fun KeyboardSpecialKeysRow(
         icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
         contentDescription = "Left arrow",
         testTag = "bt_key_left",
+        isForeground = isForeground,
         onStep = { onKeyPress(HidKeyMap.KEY_LEFT_ARROW) },
+        onRepeatStep = { onKeyRepeatStep(HidKeyMap.KEY_LEFT_ARROW) },
       )
       SpecialKeyRepeatIconChip(
         icon = Icons.Rounded.KeyboardArrowUp,
         contentDescription = "Up arrow",
         testTag = "bt_key_up",
+        isForeground = isForeground,
         onStep = { onKeyPress(HidKeyMap.KEY_UP_ARROW) },
+        onRepeatStep = { onKeyRepeatStep(HidKeyMap.KEY_UP_ARROW) },
       )
       SpecialKeyRepeatIconChip(
         icon = Icons.Rounded.KeyboardArrowDown,
         contentDescription = "Down arrow",
         testTag = "bt_key_down",
+        isForeground = isForeground,
         onStep = { onKeyPress(HidKeyMap.KEY_DOWN_ARROW) },
+        onRepeatStep = { onKeyRepeatStep(HidKeyMap.KEY_DOWN_ARROW) },
       )
       SpecialKeyRepeatIconChip(
         icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
         contentDescription = "Right arrow",
         testTag = "bt_key_right",
+        isForeground = isForeground,
         onStep = { onKeyPress(HidKeyMap.KEY_RIGHT_ARROW) },
+        onRepeatStep = { onKeyRepeatStep(HidKeyMap.KEY_RIGHT_ARROW) },
       )
       SpecialKeyTapChip(
         label = "Del",
@@ -2307,32 +2489,59 @@ private fun SpecialKeyRepeatIconChip(
   icon: ImageVector,
   contentDescription: String,
   testTag: String,
+  isForeground: Boolean,
   onStep: () -> Unit,
+  onRepeatStep: () -> Unit,
 ) {
   val interactionSource = remember { MutableInteractionSource() }
   val pressed by interactionSource.collectIsPressedAsState()
   val latestOnStep by rememberUpdatedState(onStep)
+  val latestOnRepeatStep by rememberUpdatedState(onRepeatStep)
+  val latestForeground by rememberUpdatedState(isForeground)
   var longRepeatTriggered by remember { mutableStateOf(false) }
+  val repeatScope = rememberCoroutineScope()
+  val repeatJobRef = remember { mutableStateOf<Job?>(null) }
+
+  LaunchedEffect(isForeground) {
+    if (!isForeground) {
+      repeatJobRef.value?.cancel()
+      repeatJobRef.value = null
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      repeatJobRef.value?.cancel()
+      repeatJobRef.value = null
+    }
+  }
 
   LaunchedEffect(interactionSource) {
-    var holding = false
     interactionSource.interactions.collect { interaction ->
       when (interaction) {
         is PressInteraction.Press -> {
           longRepeatTriggered = false
-          holding = true
-          delay(400L)
-          if (holding) {
-            longRepeatTriggered = true
-            while (holding) {
-              latestOnStep()
-              delay(83L)
+          repeatJobRef.value?.cancel()
+          repeatJobRef.value =
+            repeatScope.launch {
+              delay(400L)
+              if (isActive && latestForeground) {
+                longRepeatTriggered = true
+                while (isActive && latestForeground) {
+                  latestOnRepeatStep()
+                  delay(200L)
+                }
+              }
             }
-          }
         }
-        is PressInteraction.Release,
+        is PressInteraction.Release -> {
+          repeatJobRef.value?.cancel()
+          repeatJobRef.value = null
+        }
         is PressInteraction.Cancel -> {
-          holding = false
+          repeatJobRef.value?.cancel()
+          repeatJobRef.value = null
+          longRepeatTriggered = false
         }
       }
     }

@@ -109,6 +109,11 @@ class MainActivity : ComponentActivity(), com.example.nexremote.bluetoothhid.Har
     ensureBluetoothHidSession()
   }
 
+  override fun onStop() {
+    super.onStop()
+    bluetoothHidManager.releaseAllInputs()
+  }
+
   private fun ensureBluetoothHidSession() {
     bluetoothHidManager.refreshEnvironmentState()
     if (bluetoothHidManager.hasRequiredRuntimePermissions()) {

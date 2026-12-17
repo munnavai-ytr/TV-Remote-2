@@ -55,6 +55,28 @@ data class TouchpadUiState(
   val errorMessage: String? = null,
 )
 
+object ScrollTuning {
+  const val NOTCH_DISTANCE_DP: Float = 36f
+  const val MIN_GAIN: Float = 1.0f
+  const val MAX_GAIN: Float = 1.5f
+  const val GAIN_START_SPEED_DP_PER_SEC: Float = 80f
+  const val FULL_GAIN_SPEED_DP_PER_SEC: Float = 1200f
+
+  const val MAX_NOTCHES_PER_REPORT: Int = 2
+  const val MIN_REPORT_INTERVAL_MS: Long = 40L
+
+  const val MOMENTUM_MIN_START_SPEED_NOTCHES_PER_SEC: Float = 8f
+  const val MOMENTUM_MAX_INITIAL_SPEED_NOTCHES_PER_SEC: Float = 10f
+  const val MOMENTUM_DECAY_PER_FRAME: Float = 0.88f
+  const val MOMENTUM_FRAME_INTERVAL_MS: Long = 16L
+  const val MOMENTUM_STOP_SPEED_NOTCHES_PER_SEC: Float = 1.5f
+  const val MOMENTUM_MAX_TOTAL_NOTCHES: Int = 5
+
+  const val PINCH_NOTCH_DISTANCE_DP: Float = 40f
+  const val PINCH_MAX_NOTCHES_PER_REPORT: Int = 1
+  const val PINCH_MIN_REPORT_INTERVAL_MS: Long = 60L
+}
+
 object TouchpadPointerMath {
   /**
    * Smooth acceleration curve starting at 1.0x for slow precision moves
@@ -68,12 +90,15 @@ object TouchpadPointerMath {
 
   /**
    * Smooth scroll speed gain curve starting at 1.0x for slow drags
-   * and rising smoothly to 4.0x for fast swipes.
+   * and rising smoothly to 1.5x at 1200 dp/s.
    */
   fun computeScrollGain(speedDpPerSec: Float): Float {
-    val t = ((abs(speedDpPerSec) - 80f) / 1120f).coerceIn(0f, 1f)
+    val span =
+      (ScrollTuning.FULL_GAIN_SPEED_DP_PER_SEC - ScrollTuning.GAIN_START_SPEED_DP_PER_SEC)
+        .coerceAtLeast(1f)
+    val t = ((abs(speedDpPerSec) - ScrollTuning.GAIN_START_SPEED_DP_PER_SEC) / span).coerceIn(0f, 1f)
     val smooth = t * t * (3f - 2f * t)
-    return 1.0f + 3.0f * smooth
+    return ScrollTuning.MIN_GAIN + (ScrollTuning.MAX_GAIN - ScrollTuning.MIN_GAIN) * smooth
   }
 
   /**
@@ -249,15 +274,17 @@ class TouchpadViewModel @Inject constructor(
         showConnectSheet = false,
         showMoreSheet = false,
       )
-    hidManager.releaseAllMouseButtons()
-    hidManager.releasePinchCtrlNow()
+    hidManager.releaseAllInputs()
+  }
+
+  fun onScreenPaused() {
+    hidManager.releaseAllInputs()
   }
 
   fun toggleInputMode() {
     val next =
       if (localUiState.value.inputMode == TouchpadInputMode.TOUCHPAD) {
-        hidManager.releaseAllMouseButtons()
-        hidManager.releasePinchCtrlNow()
+        hidManager.releaseAllInputs()
         TouchpadInputMode.KEYBOARD
       } else {
         TouchpadInputMode.TOUCHPAD
@@ -344,6 +371,10 @@ class TouchpadViewModel @Inject constructor(
     hidManager.releaseAllMouseButtons()
   }
 
+  fun onReleaseAllInputs() {
+    hidManager.releaseAllInputs()
+  }
+
   fun onLeftClick() {
     hidManager.sendLeftClick()
   }
@@ -370,9 +401,18 @@ class TouchpadViewModel @Inject constructor(
     hidManager.sendConsumerKey(usageId)
   }
 
+  fun onConsumerRepeatStep(usageId: Int) {
+    hidManager.sendConsumerRepeatStep(usageId)
+  }
+
   fun onKeyPress(keyCode: Byte) {
     val mod = consumeArmedModifiers()
     hidManager.sendKeyPress(mod, keyCode)
+  }
+
+  fun onKeyRepeatStep(keyCode: Byte) {
+    val mod = consumeArmedModifiers()
+    hidManager.sendKeyRepeatStep(mod, keyCode)
   }
 
   fun onDpadKeyDown(keyCode: Byte) {
@@ -422,8 +462,7 @@ class TouchpadViewModel @Inject constructor(
 
   override fun onCleared() {
     super.onCleared()
-    hidManager.releaseAllMouseButtons()
-    hidManager.releasePinchCtrlNow()
+    hidManager.releaseAllInputs()
   }
 
   private data class HidCoreSnapshot(

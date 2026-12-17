@@ -182,7 +182,7 @@ class BluetoothHidUnitTest {
   }
 
   @Test
-  fun `pointer acceleration scales from 1x to 3x and scroll gain scales from 1x to 4x`() {
+  fun `pointer acceleration scales from 1x to 3x and scroll gain scales from 1x to 1_5x`() {
     assertEquals(1.0f, TouchpadPointerMath.computeAccelerationGain(0f), 0.001f)
     assertEquals(1.0f, TouchpadPointerMath.computeAccelerationGain(40f), 0.001f)
     val mid = TouchpadPointerMath.computeAccelerationGain(500f)
@@ -190,10 +190,11 @@ class BluetoothHidUnitTest {
     assertEquals(3.0f, TouchpadPointerMath.computeAccelerationGain(1200f), 0.001f)
 
     assertEquals(1.0f, TouchpadPointerMath.computeScrollGain(0f), 0.001f)
-    assertEquals(1.0f, TouchpadPointerMath.computeScrollGain(60f), 0.001f)
+    assertEquals(1.0f, TouchpadPointerMath.computeScrollGain(80f), 0.001f)
     val scrollMid = TouchpadPointerMath.computeScrollGain(640f)
-    assertTrue(scrollMid > 1.5f && scrollMid < 3.5f)
-    assertEquals(4.0f, TouchpadPointerMath.computeScrollGain(1500f), 0.001f)
+    assertTrue(scrollMid > 1.15f && scrollMid < 1.35f)
+    assertEquals(1.5f, TouchpadPointerMath.computeScrollGain(1200f), 0.001f)
+    assertEquals(1.5f, TouchpadPointerMath.computeScrollGain(1500f), 0.001f)
   }
 
   @Test
