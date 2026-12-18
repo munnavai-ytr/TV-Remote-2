@@ -13,8 +13,10 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.MainActivity
+import com.example.nexremote.core.common.CrashReportStore
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,36 +28,63 @@ import kotlinx.coroutines.launch
 class BluetoothHidService : Service() {
   @Inject lateinit var bluetoothHidManager: BluetoothHidManager
 
-  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  private val serviceScope =
+    CoroutineScope(
+      SupervisorJob() +
+        Dispatchers.Main.immediate +
+        CrashReportStore.coroutineExceptionHandler("BluetoothHidService"),
+    )
   private var stateObserverJob: Job? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (intent?.action == ACTION_DISCONNECT) {
-      bluetoothHidManager.disconnectActiveDevice()
-      ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-      stopSelf()
-      return START_NOT_STICKY
-    }
-
-    val boxName =
-      intent?.getStringExtra(EXTRA_DEVICE_NAME)?.takeIf { it.isNotBlank() }
-        ?: bluetoothHidManager.connectedDeviceName.value
-        ?: "TV Box"
-
-    ensureNotificationChannel()
-    val notification = buildNotification(boxName)
-    val serviceType =
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-      } else {
-        0
+    return try {
+      if (intent?.action == ACTION_DISCONNECT) {
+        runCatching { bluetoothHidManager.disconnectActiveDevice() }
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        runCatching { stopSelf() }
+        return START_NOT_STICKY
       }
-    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
 
-    observeConnectionState()
-    return START_STICKY
+      val boxName =
+        intent?.getStringExtra(EXTRA_DEVICE_NAME)?.takeIf { it.isNotBlank() }
+          ?: bluetoothHidManager.connectedDeviceName.value
+          ?: "TV Box"
+
+      ensureNotificationChannel()
+      val notification = buildNotification(boxName)
+      val serviceType =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        } else {
+          0
+        }
+      try {
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+      } catch (t: Throwable) {
+        CrashReportStore.recordHandledError(
+          component = "BluetoothHidService.startForeground",
+          throwable = t,
+          context = applicationContext,
+        )
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        runCatching { stopSelf() }
+        return START_NOT_STICKY
+      }
+
+      observeConnectionState()
+      START_STICKY
+    } catch (t: Throwable) {
+      CrashReportStore.recordHandledError(
+        component = "BluetoothHidService.onStartCommand",
+        throwable = t,
+        context = applicationContext,
+      )
+      runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+      runCatching { stopSelf() }
+      START_NOT_STICKY
+    }
   }
 
   private fun observeConnectionState() {
@@ -63,16 +92,28 @@ class BluetoothHidService : Service() {
     stateObserverJob =
       serviceScope.launch {
         bluetoothHidManager.connectionState.collect { state ->
-          if (state == HidConnectionState.DISCONNECTED) {
-            ServiceCompat.stopForeground(
-              this@BluetoothHidService,
-              ServiceCompat.STOP_FOREGROUND_REMOVE,
+          try {
+            if (state == HidConnectionState.DISCONNECTED) {
+              runCatching {
+                ServiceCompat.stopForeground(
+                  this@BluetoothHidService,
+                  ServiceCompat.STOP_FOREGROUND_REMOVE,
+                )
+              }
+              runCatching { stopSelf() }
+            } else if (state == HidConnectionState.CONNECTED) {
+              val name = bluetoothHidManager.connectedDeviceName.value ?: "TV Box"
+              val manager = getSystemService(NotificationManager::class.java)
+              manager?.notify(NOTIFICATION_ID, buildNotification(name))
+            }
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (t: Throwable) {
+            CrashReportStore.recordHandledError(
+              component = "BluetoothHidService.observer",
+              throwable = t,
+              context = applicationContext,
             )
-            stopSelf()
-          } else if (state == HidConnectionState.CONNECTED) {
-            val name = bluetoothHidManager.connectedDeviceName.value ?: "TV Box"
-            val manager = getSystemService(NotificationManager::class.java)
-            manager?.notify(NOTIFICATION_ID, buildNotification(name))
           }
         }
       }

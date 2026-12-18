@@ -1,12 +1,15 @@
 package com.example.nexremote.di
 
 import android.content.Context
+import android.database.sqlite.SQLiteException
 import androidx.room.Room
+import com.example.nexremote.core.common.CrashReportStore
 import com.example.nexremote.core.common.DefaultDispatcherProvider
 import com.example.nexremote.core.common.DispatcherProvider
 import com.example.nexremote.core.discovery.CompositeLocalDiscoveryService
 import com.example.nexremote.core.discovery.LocalDiscoveryService
 import com.example.nexremote.data.local.db.NexRemoteDatabase
+import com.example.nexremote.data.local.db.SafeRoomOpenHelperFactory
 import com.example.nexremote.data.local.db.TvDeviceDao
 import com.example.nexremote.data.local.db.WaltonGroupDao
 import com.example.nexremote.data.repository.CredentialRepositoryImpl
@@ -44,10 +47,26 @@ import okhttp3.OkHttpClient
 @Module
 @InstallIn(SingletonComponent::class)
 object DatabaseModule {
+  private const val DATABASE_NAME = "nexremote.db"
+
   @Provides
   @Singleton
-  fun provideNexRemoteDatabase(@ApplicationContext context: Context): NexRemoteDatabase =
-    Room.databaseBuilder(context, NexRemoteDatabase::class.java, "nexremote.db")
+  fun provideNexRemoteDatabase(@ApplicationContext context: Context): NexRemoteDatabase {
+    return try {
+      buildNexRemoteDatabase(context)
+    } catch (err: Throwable) {
+      if (err !is IllegalStateException && err !is SQLiteException) {
+        throw err
+      }
+      CrashReportStore.recordHandledError("DatabaseModule", err, context)
+      runCatching { context.deleteDatabase(DATABASE_NAME) }
+      buildNexRemoteDatabase(context)
+    }
+  }
+
+  private fun buildNexRemoteDatabase(context: Context): NexRemoteDatabase =
+    Room.databaseBuilder(context, NexRemoteDatabase::class.java, DATABASE_NAME)
+      .openHelperFactory(SafeRoomOpenHelperFactory(context))
       .addMigrations(NexRemoteDatabase.MIGRATION_1_2)
       .fallbackToDestructiveMigration(dropAllTables = false)
       .build()

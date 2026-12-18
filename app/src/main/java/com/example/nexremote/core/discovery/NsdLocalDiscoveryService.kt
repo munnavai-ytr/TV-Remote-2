@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import com.example.nexremote.core.common.CrashReportStore
 import com.example.nexremote.core.common.NexRemoteLogger
 import com.example.nexremote.core.network.NetworkMonitor
 import com.example.nexremote.domain.model.AdvertisedServiceEndpoint
@@ -21,6 +22,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -83,9 +85,15 @@ class NsdLocalDiscoveryService @Inject constructor(
 
     val wifiWatcherJob = launch {
       networkMonitor.state.collect { lan ->
-        if (!lan.isLocalNetworkAvailable) {
-          NexRemoteLogger.w("NSD", "Local Wi-Fi/LAN lost during active discovery; closing scan.")
-          close(IllegalStateException("Wi-Fi connection lost during TV scan."))
+        try {
+          if (!lan.isLocalNetworkAvailable) {
+            NexRemoteLogger.w("NSD", "Local Wi-Fi/LAN lost during active discovery; closing scan.")
+            close(IllegalStateException("Wi-Fi connection lost during TV scan."))
+          }
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (t: Throwable) {
+          CrashReportStore.recordHandledError("NsdLocalDiscoveryService.wifiWatcher", t, context)
         }
       }
     }

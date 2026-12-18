@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.navigation.toRoute
+import com.example.nexremote.core.common.CrashReportStore
 import com.example.nexremote.core.common.DispatcherProvider
 import com.example.nexremote.domain.driver.TvDriverRegistry
 import com.example.nexremote.domain.driver.TvPairingDriver
@@ -18,6 +19,7 @@ import com.example.nexremote.domain.usecase.ConnectToDeviceUseCase
 import com.example.nexremote.presentation.navigation.NexRemoteRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,22 +76,28 @@ class PairingViewModel @Inject constructor(
     } else {
       viewModelScope.launch {
         pairingDriver?.pairingState?.collect { state ->
-          if (!pairingStartedForTarget) return@collect
-          val emittedDeviceId = state.deviceOrNull()?.id
-          if (emittedDeviceId != null && emittedDeviceId != targetDevice.id) return@collect
+          try {
+            if (!pairingStartedForTarget) return@collect
+            val emittedDeviceId = state.deviceOrNull()?.id
+            if (emittedDeviceId != null && emittedDeviceId != targetDevice.id) return@collect
 
-          if (state != PairingState.Idle) {
-            _pairingState.value = state
-            if (state is PairingState.Connected && !autoConnectLaunched) {
-              pairingCompleted = true
-              autoConnectLaunched = true
-              deviceRepository.saveOrUpdateDevice(state.device)
-              state.device.credentialRefId?.let { ref ->
-                deviceRepository.markPaired(state.device.id, ref)
+            if (state != PairingState.Idle) {
+              _pairingState.value = state
+              if (state is PairingState.Connected && !autoConnectLaunched) {
+                pairingCompleted = true
+                autoConnectLaunched = true
+                deviceRepository.saveOrUpdateDevice(state.device)
+                state.device.credentialRefId?.let { ref ->
+                  deviceRepository.markPaired(state.device.id, ref)
+                }
+                // Automatically connect to TLS control channel (port 6466) with pinned cert
+                connectToDeviceUseCase(state.device)
               }
-              // Automatically connect to TLS control channel (port 6466) with pinned cert
-              connectToDeviceUseCase(state.device)
             }
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (t: Throwable) {
+            CrashReportStore.recordHandledError("PairingViewModel.collector", t)
           }
         }
       }
@@ -175,7 +183,11 @@ class PairingViewModel @Inject constructor(
     super.onCleared()
     if (pairingStartedForTarget && !pairingCompleted) {
       val driver = pairingDriver ?: return
-      CoroutineScope(SupervisorJob() + dispatchers.io).launch {
+      CoroutineScope(
+        SupervisorJob() +
+          dispatchers.io +
+          CrashReportStore.coroutineExceptionHandler("PairingViewModel.cleanup"),
+      ).launch {
         driver.cancelPairing()
       }
     }

@@ -1,5 +1,6 @@
 package com.example.nexremote.drivers
 
+import com.example.nexremote.core.common.CrashReportStore
 import com.example.nexremote.domain.driver.TvPairingDriver
 import com.example.nexremote.domain.driver.TvRemoteDriver
 import com.example.nexremote.domain.model.CapabilityStatus
@@ -19,6 +20,7 @@ import com.example.nexremote.drivers.androidtv.AndroidTvRemoteSession
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,7 +50,12 @@ class AndroidTvBoxDriver @Inject constructor(
 
   override val isProtocolImplemented: Boolean = true
 
-  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+  private val scope =
+    CoroutineScope(
+      SupervisorJob() +
+        Dispatchers.Default +
+        CrashReportStore.coroutineExceptionHandler("AndroidTvBoxDriver"),
+    )
   private val observerStarted = AtomicBoolean(false)
   private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
   override val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -61,14 +68,20 @@ class AndroidTvBoxDriver @Inject constructor(
     if (!observerStarted.compareAndSet(false, true)) return
     scope.launch {
       remoteSession.connectionState.collect { liveState ->
-        if (activeUsesRemoteV2) {
-          _connectionState.value = liveState
-          if (liveState is ConnectionState.Disconnected ||
-            liveState is ConnectionState.AuthenticationFailed ||
-            liveState is ConnectionState.Unsupported
-          ) {
-            activeUsesRemoteV2 = false
+        try {
+          if (activeUsesRemoteV2) {
+            _connectionState.value = liveState
+            if (liveState is ConnectionState.Disconnected ||
+              liveState is ConnectionState.AuthenticationFailed ||
+              liveState is ConnectionState.Unsupported
+            ) {
+              activeUsesRemoteV2 = false
+            }
           }
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (t: Throwable) {
+          CrashReportStore.recordHandledError("AndroidTvBoxDriver.collector", t)
         }
       }
     }

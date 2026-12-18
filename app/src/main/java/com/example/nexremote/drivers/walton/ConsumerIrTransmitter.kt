@@ -8,12 +8,14 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.nexremote.core.common.CrashReportStore
 import com.example.nexremote.core.hardware.IrHardwareReport
 import com.example.nexremote.domain.model.RemoteKey
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
@@ -201,7 +203,12 @@ class IrProfileStore @Inject constructor(
 ) {
   private val json = Json { ignoreUnknownKeys = true }
   private val activeProfileKey = stringPreferencesKey("active_walton_ir_profile_json")
-  private val scope = CoroutineScope(SupervisorJob() + dispatchers.io)
+  private val scope =
+    CoroutineScope(
+      SupervisorJob() +
+        dispatchers.io +
+        CrashReportStore.coroutineExceptionHandler("IrProfileStore", context),
+    )
   private val _cachedProfile = MutableStateFlow<IrCommandProfile?>(null)
 
   val activeProfileFlow: Flow<IrCommandProfile?> =
@@ -213,7 +220,15 @@ class IrProfileStore @Inject constructor(
 
   init {
     scope.launch {
-      activeProfileFlow.collect { profile -> _cachedProfile.value = profile }
+      activeProfileFlow.collect { profile ->
+        try {
+          _cachedProfile.value = profile
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (t: Throwable) {
+          CrashReportStore.recordHandledError("IrProfileStore.collector", t, context)
+        }
+      }
     }
   }
 

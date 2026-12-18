@@ -1,5 +1,6 @@
 package com.example.nexremote.presentation.screens.settings
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -10,18 +11,34 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -42,6 +59,13 @@ fun SettingsScreen(
   viewModel: SettingsViewModel = hiltViewModel(),
 ) {
   val settings by viewModel.settings.collectAsStateWithLifecycle()
+  val lastCrashReport by viewModel.lastCrashReport.collectAsStateWithLifecycle()
+  val clipboardManager = LocalClipboardManager.current
+  val context = LocalContext.current
+
+  LaunchedEffect(Unit) {
+    viewModel.refreshLastCrashReport()
+  }
 
   Column(
     modifier = modifier.fillMaxSize(),
@@ -128,6 +152,73 @@ fun SettingsScreen(
                 onClick = { viewModel.setLanguagePreference(language) },
                 label = { Text(language.label) },
               )
+            }
+          }
+        }
+      }
+
+      if (!lastCrashReport.isNullOrBlank()) {
+        item { SectionHeader(title = "Crash Diagnostics") }
+
+        item {
+          HairlineSurfaceCard(
+            modifier = Modifier.fillMaxWidth().testTag("setting_last_crash_card"),
+          ) {
+            Text(
+              text = "Last crash report",
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(modifier = Modifier.height(NexSpacing.xs))
+            Surface(
+              color = MaterialTheme.colorScheme.surface,
+              shape = MaterialTheme.shapes.small,
+              modifier = Modifier.fillMaxWidth().heightIn(min = 80.dp, max = 240.dp),
+            ) {
+              Text(
+                text = lastCrashReport.orEmpty(),
+                style = NexMonoTextStyle,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier =
+                  Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(NexSpacing.sm)
+                    .testTag("setting_last_crash_text"),
+              )
+            }
+            Spacer(modifier = Modifier.height(NexSpacing.sm))
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(NexSpacing.sm, Alignment.End),
+            ) {
+              OutlinedButton(
+                onClick = {
+                  clipboardManager.setText(AnnotatedString(lastCrashReport.orEmpty()))
+                  Toast.makeText(context, "Crash report copied", Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.testTag("setting_last_crash_copy"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.ContentCopy,
+                  contentDescription = "Copy crash report",
+                  modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Copy")
+              }
+              OutlinedButton(
+                onClick = { viewModel.clearLastCrashReport() },
+                modifier = Modifier.testTag("setting_last_crash_clear"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.DeleteOutline,
+                  contentDescription = "Clear crash report",
+                  modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Clear")
+              }
             }
           }
         }

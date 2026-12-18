@@ -2,6 +2,7 @@ package com.example.nexremote.drivers.androidtv
 
 import android.content.Context
 import android.os.Build
+import com.example.nexremote.core.common.CrashReportStore
 import com.example.nexremote.core.common.DispatcherProvider
 import com.example.nexremote.core.common.NetworkInputValidator
 import com.example.nexremote.core.common.NexRemoteError
@@ -36,6 +37,7 @@ import javax.inject.Singleton
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -67,7 +69,12 @@ class AndroidTvRemoteSession @Inject constructor(
     private const val READER_TIMEOUT_MS = 0 // persistent blocking read on IO thread
   }
 
-  private val scope = CoroutineScope(SupervisorJob() + dispatchers.io)
+  private val scope =
+    CoroutineScope(
+      SupervisorJob() +
+        dispatchers.io +
+        CrashReportStore.coroutineExceptionHandler("AndroidTvRemoteSession", context),
+    )
   private val connectionMutex = Mutex()
   private val writeMutex = Mutex()
 
@@ -355,6 +362,8 @@ class AndroidTvRemoteSession @Inject constructor(
               else -> Unit
             }
           }
+        } catch (ce: CancellationException) {
+          throw ce
         } catch (e: Exception) {
           if (!intentionalDisconnect.get()) {
             NexRemoteLogger.w("RemoteSession", "Control socket closed unexpectedly", e)

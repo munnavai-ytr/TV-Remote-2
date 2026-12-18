@@ -1,5 +1,6 @@
 package com.example.nexremote.data.repository
 
+import com.example.nexremote.core.common.CrashReportStore
 import com.example.nexremote.core.common.DispatcherProvider
 import com.example.nexremote.core.common.NexRemoteError
 import com.example.nexremote.core.common.NexRemoteLogger
@@ -33,6 +34,7 @@ import com.example.nexremote.domain.repository.RemoteSessionRepository
 import com.example.nexremote.domain.repository.SettingsRepository
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -191,18 +193,26 @@ class DiscoveryRepositoryImpl @Inject constructor(
     var stageWatcherJob: Job? = null
     if (composite != null) {
       stageWatcherJob =
-        CoroutineScope(SupervisorJob()).launch {
+        CoroutineScope(
+          SupervisorJob() + CrashReportStore.coroutineExceptionHandler("DiscoveryRepository"),
+        ).launch {
           composite.liveProgress.collect { progress ->
-            if (_discoveryStatus.value is DiscoveryStatus.Scanning) {
-              _discoveryStatus.value =
-                DiscoveryStatus.Scanning(
-                  activeProtocols = progress.activeProtocols,
-                  currentStage = progress.currentStage,
-                  completedStages = progress.completedStages,
-                  elapsedMs = (System.currentTimeMillis() - scanStartMs).coerceAtLeast(0L),
-                  filter = filter,
-                  subnetFallbackEnabled = includeSubnetFallback,
-                )
+            try {
+              if (_discoveryStatus.value is DiscoveryStatus.Scanning) {
+                _discoveryStatus.value =
+                  DiscoveryStatus.Scanning(
+                    activeProtocols = progress.activeProtocols,
+                    currentStage = progress.currentStage,
+                    completedStages = progress.completedStages,
+                    elapsedMs = (System.currentTimeMillis() - scanStartMs).coerceAtLeast(0L),
+                    filter = filter,
+                    subnetFallbackEnabled = includeSubnetFallback,
+                  )
+              }
+            } catch (ce: CancellationException) {
+              throw ce
+            } catch (t: Throwable) {
+              CrashReportStore.recordHandledError("DiscoveryRepository.stageWatcher", t)
             }
           }
         }
@@ -270,7 +280,12 @@ class RemoteSessionRepositoryImpl @Inject constructor(
   private val protocolDetector: ProtocolDetector,
   dispatchers: DispatcherProvider,
 ) : RemoteSessionRepository {
-  private val scope = CoroutineScope(SupervisorJob() + dispatchers.io)
+  private val scope =
+    CoroutineScope(
+      SupervisorJob() +
+        dispatchers.io +
+        CrashReportStore.coroutineExceptionHandler("RemoteSessionRepository"),
+    )
   private var driverStateJob: Job? = null
   private var driverImeJob: Job? = null
 
@@ -388,16 +403,22 @@ class RemoteSessionRepositoryImpl @Inject constructor(
     driverStateJob =
       scope.launch {
         driver.connectionState.collect { liveState ->
-          if (liveState is ConnectionState.AuthenticationFailed && liveState.credentialsInvalidated) {
-            deviceRepository.clearPairing(liveState.device.id)
-          }
-          if (_activeConnection.value !is ConnectionState.Reconnecting ||
-            liveState is ConnectionState.Connected ||
-            liveState is ConnectionState.AuthenticationFailed ||
-            liveState is ConnectionState.PairingRequired ||
-            liveState is ConnectionState.Unsupported
-          ) {
-            _activeConnection.value = liveState
+          try {
+            if (liveState is ConnectionState.AuthenticationFailed && liveState.credentialsInvalidated) {
+              deviceRepository.clearPairing(liveState.device.id)
+            }
+            if (_activeConnection.value !is ConnectionState.Reconnecting ||
+              liveState is ConnectionState.Connected ||
+              liveState is ConnectionState.AuthenticationFailed ||
+              liveState is ConnectionState.PairingRequired ||
+              liveState is ConnectionState.Unsupported
+            ) {
+              _activeConnection.value = liveState
+            }
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (t: Throwable) {
+            CrashReportStore.recordHandledError("RemoteSessionRepository.driverState", t)
           }
         }
       }
@@ -405,7 +426,15 @@ class RemoteSessionRepositoryImpl @Inject constructor(
     driver.imeInputState?.let { imeFlow ->
       driverImeJob =
         scope.launch {
-          imeFlow.collect { _imeInputState.value = it }
+          imeFlow.collect { state ->
+            try {
+              _imeInputState.value = state
+            } catch (ce: CancellationException) {
+              throw ce
+            } catch (t: Throwable) {
+              CrashReportStore.recordHandledError("RemoteSessionRepository.imeState", t)
+            }
+          }
         }
     }
 

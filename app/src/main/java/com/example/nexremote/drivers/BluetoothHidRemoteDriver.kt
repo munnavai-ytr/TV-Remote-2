@@ -4,6 +4,7 @@ import com.example.nexremote.bluetoothhid.BluetoothHidManager
 import com.example.nexremote.bluetoothhid.HidConnectionState
 import com.example.nexremote.bluetoothhid.HidDescriptors
 import com.example.nexremote.bluetoothhid.HidKeyMap
+import com.example.nexremote.core.common.CrashReportStore
 import com.example.nexremote.domain.driver.TvPairingDriver
 import com.example.nexremote.domain.driver.TvRemoteDriver
 import com.example.nexremote.domain.model.CapabilityStatus
@@ -18,6 +19,7 @@ import com.example.nexremote.domain.model.RemoteKey
 import com.example.nexremote.domain.model.TvDevice
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,7 +57,12 @@ class BluetoothHidRemoteDriver @Inject constructor(
   override val isProtocolImplemented: Boolean = true
   override val pairingDriver: TvPairingDriver? = null
 
-  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val scope =
+    CoroutineScope(
+      SupervisorJob() +
+        Dispatchers.IO +
+        CrashReportStore.coroutineExceptionHandler("BluetoothHidRemoteDriver"),
+    )
   private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
   override val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
@@ -65,23 +72,29 @@ class BluetoothHidRemoteDriver @Inject constructor(
   init {
     scope.launch {
       bluetoothHidManager.connectionState.collect { hidState ->
-        val target = activeTargetDevice ?: return@collect
-        when (hidState) {
-          HidConnectionState.CONNECTED -> {
-            _connectionState.value = ConnectionState.Connected(target, supportedCapabilities)
-          }
-          HidConnectionState.CONNECTING -> {
-            _connectionState.value = ConnectionState.Connecting(target)
-          }
-          HidConnectionState.DISCONNECTED -> {
-            longPressRepeatJob?.cancel()
-            longPressRepeatJob = null
-            if (_connectionState.value !is ConnectionState.Error &&
-              _connectionState.value !is ConnectionState.Unsupported
-            ) {
-              _connectionState.value = ConnectionState.Disconnected
+        try {
+          val target = activeTargetDevice ?: return@collect
+          when (hidState) {
+            HidConnectionState.CONNECTED -> {
+              _connectionState.value = ConnectionState.Connected(target, supportedCapabilities)
+            }
+            HidConnectionState.CONNECTING -> {
+              _connectionState.value = ConnectionState.Connecting(target)
+            }
+            HidConnectionState.DISCONNECTED -> {
+              longPressRepeatJob?.cancel()
+              longPressRepeatJob = null
+              if (_connectionState.value !is ConnectionState.Error &&
+                _connectionState.value !is ConnectionState.Unsupported
+              ) {
+                _connectionState.value = ConnectionState.Disconnected
+              }
             }
           }
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (t: Throwable) {
+          CrashReportStore.recordHandledError("BluetoothHidRemoteDriver.collector", t)
         }
       }
     }
@@ -235,9 +248,15 @@ class BluetoothHidRemoteDriver @Inject constructor(
           longPressRepeatJob?.cancel()
           longPressRepeatJob =
             scope.launch {
-              while (bluetoothHidManager.connectionState.value == HidConnectionState.CONNECTED) {
-                bluetoothHidManager.sendConsumerRepeatStep(consumerUsage)
-                delay(200L)
+              try {
+                while (bluetoothHidManager.connectionState.value == HidConnectionState.CONNECTED) {
+                  bluetoothHidManager.sendConsumerRepeatStep(consumerUsage)
+                  delay(200L)
+                }
+              } catch (ce: CancellationException) {
+                throw ce
+              } catch (t: Throwable) {
+                CrashReportStore.recordHandledError("BluetoothHidRemoteDriver.repeat", t)
               }
             }
         }

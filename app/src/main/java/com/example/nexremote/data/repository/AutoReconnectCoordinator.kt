@@ -2,6 +2,7 @@ package com.example.nexremote.data.repository
 
 import com.example.nexremote.bluetoothhid.BluetoothHidManager
 import com.example.nexremote.bluetoothhid.HidConnectionState
+import com.example.nexremote.core.common.CrashReportStore
 import com.example.nexremote.core.common.DispatcherProvider
 import com.example.nexremote.core.common.NexRemoteLogger
 import com.example.nexremote.core.network.NetworkMonitor
@@ -17,6 +18,7 @@ import com.example.nexremote.drivers.BluetoothHidRemoteDriver
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -51,7 +53,12 @@ class AutoReconnectCoordinator @Inject constructor(
   private val bluetoothHidManager: BluetoothHidManager,
   dispatchers: DispatcherProvider,
 ) {
-  private val scope = CoroutineScope(SupervisorJob() + dispatchers.io)
+  private val scope =
+    CoroutineScope(
+      SupervisorJob() +
+        dispatchers.io +
+        CrashReportStore.coroutineExceptionHandler("AutoReconnectCoordinator"),
+    )
   private val started = AtomicBoolean(false)
   private var reconnectJob: Job? = null
 
@@ -67,42 +74,51 @@ class AutoReconnectCoordinator @Inject constructor(
       ) { state, address, name -> Triple(state, address, name) }
         .distinctUntilChanged()
         .collect { (hidState, address, name) ->
-          if (hidState == HidConnectionState.CONNECTED && !address.isNullOrBlank()) {
-            val deviceId = BluetoothHidRemoteDriver.savedDeviceIdForAddress(address)
-            val existing =
-              deviceRepository.getDeviceById(deviceId)
-                ?: deviceRepository.observeSavedDevices().first().firstOrNull {
-                  it.protocol == ProtocolType.BLUETOOTH_HID && it.bluetoothAddress == address
-                }
-            val displayName =
-              existing?.name?.takeIf { it.isNotBlank() }
-                ?: name?.takeIf { it.isNotBlank() }
-                ?: address
-            val btDevice =
-              TvDevice(
-                id = existing?.id ?: deviceId,
-                name = displayName,
-                brand = DeviceBrand.ANDROID_BOX,
-                deviceType = DeviceType.ANDROID_TV_BOX,
-                ipAddress = null,
-                port = 0,
-                protocol = ProtocolType.BLUETOOTH_HID,
-                lastConnectedEpochMs = System.currentTimeMillis(),
-                isPaired = true,
-                bluetoothAddress = address,
-                capabilities = BluetoothHidRemoteDriver.CAPABILITIES,
-              )
-            deviceRepository.saveOrUpdateDevice(btDevice)
+          try {
+            if (hidState == HidConnectionState.CONNECTED && !address.isNullOrBlank()) {
+              val deviceId = BluetoothHidRemoteDriver.savedDeviceIdForAddress(address)
+              val existing =
+                deviceRepository.getDeviceById(deviceId)
+                  ?: deviceRepository.observeSavedDevices().first().firstOrNull {
+                    it.protocol == ProtocolType.BLUETOOTH_HID && it.bluetoothAddress == address
+                  }
+              val displayName =
+                existing?.name?.takeIf { it.isNotBlank() }
+                  ?: name?.takeIf { it.isNotBlank() }
+                  ?: address
+              val btDevice =
+                TvDevice(
+                  id = existing?.id ?: deviceId,
+                  name = displayName,
+                  brand = DeviceBrand.ANDROID_BOX,
+                  deviceType = DeviceType.ANDROID_TV_BOX,
+                  ipAddress = null,
+                  port = 0,
+                  protocol = ProtocolType.BLUETOOTH_HID,
+                  lastConnectedEpochMs = System.currentTimeMillis(),
+                  isPaired = true,
+                  bluetoothAddress = address,
+                  capabilities = BluetoothHidRemoteDriver.CAPABILITIES,
+                )
+              deviceRepository.saveOrUpdateDevice(btDevice)
 
-            val activeConn = sessionRepository.activeConnection.value
-            val activeDev = sessionRepository.activeDevice.value
-            val shouldSyncSession =
-              activeConn is ConnectionState.Disconnected ||
-                activeDev?.id == btDevice.id ||
-                (activeDev?.protocol == ProtocolType.BLUETOOTH_HID && activeConn !is ConnectionState.Connected)
-            if (shouldSyncSession && !sessionRepository.isUserDisconnected.value) {
-              sessionRepository.connect(btDevice)
+              val activeConn = sessionRepository.activeConnection.value
+              val activeDev = sessionRepository.activeDevice.value
+              val shouldSyncSession =
+                activeConn is ConnectionState.Disconnected ||
+                  activeDev?.id == btDevice.id ||
+                  (activeDev?.protocol == ProtocolType.BLUETOOTH_HID && activeConn !is ConnectionState.Connected)
+              if (shouldSyncSession && !sessionRepository.isUserDisconnected.value) {
+                sessionRepository.connect(btDevice)
+              }
             }
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (t: Throwable) {
+            CrashReportStore.recordHandledError(
+              component = "AutoReconnectCoordinator.btSaveCollector",
+              throwable = t,
+            )
           }
         }
     }
@@ -113,21 +129,30 @@ class AutoReconnectCoordinator @Inject constructor(
         .map { it.isLocalNetworkAvailable to it.localIpv4Address }
         .distinctUntilChanged()
         .collect { (lanUp, _) ->
-          val state = sessionRepository.activeConnection.value
-          if ((state is ConnectionState.Disconnected || state is ConnectionState.Error) &&
-            !sessionRepository.isUserDisconnected.value &&
-            reconnectJob?.isActive != true
-          ) {
-            val preferred =
-              (state as? ConnectionState.Error)?.device ?: sessionRepository.activeDevice.value
-            if (lanUp || preferred?.protocol == ProtocolType.BLUETOOTH_HID) {
-              launchBoundedReconnect(preferredDevice = preferred)
-            } else {
-              val fallback = selectReconnectTarget()
-              if (fallback?.protocol == ProtocolType.BLUETOOTH_HID) {
-                launchBoundedReconnect(preferredDevice = fallback)
+          try {
+            val state = sessionRepository.activeConnection.value
+            if ((state is ConnectionState.Disconnected || state is ConnectionState.Error) &&
+              !sessionRepository.isUserDisconnected.value &&
+              reconnectJob?.isActive != true
+            ) {
+              val preferred =
+                (state as? ConnectionState.Error)?.device ?: sessionRepository.activeDevice.value
+              if (lanUp || preferred?.protocol == ProtocolType.BLUETOOTH_HID) {
+                launchBoundedReconnect(preferredDevice = preferred)
+              } else {
+                val fallback = selectReconnectTarget()
+                if (fallback?.protocol == ProtocolType.BLUETOOTH_HID) {
+                  launchBoundedReconnect(preferredDevice = fallback)
+                }
               }
             }
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (t: Throwable) {
+            CrashReportStore.recordHandledError(
+              component = "AutoReconnectCoordinator.networkCollector",
+              throwable = t,
+            )
           }
         }
     }
@@ -135,34 +160,43 @@ class AutoReconnectCoordinator @Inject constructor(
     // 2. Recover cleanly when an active session drops unexpectedly
     scope.launch {
       sessionRepository.activeConnection.collect { state ->
-        val candidate =
-          when (state) {
-            is ConnectionState.Error ->
-              state.device?.takeIf {
-                !state.isProtocolPending &&
-                  (it.isPaired ||
+        try {
+          val candidate =
+            when (state) {
+              is ConnectionState.Error ->
+                state.device?.takeIf {
+                  !state.isProtocolPending &&
+                    (it.isPaired ||
+                      it.protocol == ProtocolType.ADB_NETWORK ||
+                      it.protocol == ProtocolType.BLUETOOTH_HID)
+                }
+              ConnectionState.Disconnected ->
+                sessionRepository.activeDevice.value?.takeIf {
+                  it.isPaired ||
                     it.protocol == ProtocolType.ADB_NETWORK ||
-                    it.protocol == ProtocolType.BLUETOOTH_HID)
-              }
-            ConnectionState.Disconnected ->
-              sessionRepository.activeDevice.value?.takeIf {
-                it.isPaired ||
-                  it.protocol == ProtocolType.ADB_NETWORK ||
-                  it.protocol == ProtocolType.BLUETOOTH_HID
-              }
-            else -> null
+                    it.protocol == ProtocolType.BLUETOOTH_HID
+                }
+              else -> null
+            }
+          val transportAvailable =
+            (candidate?.protocol == ProtocolType.BLUETOOTH_HID &&
+              !bluetoothHidManager.isUserDisconnected.value) ||
+              (candidate?.protocol != ProtocolType.BLUETOOTH_HID &&
+                networkMonitor.state.value.isLocalNetworkAvailable)
+          if (candidate != null &&
+            !sessionRepository.isUserDisconnected.value &&
+            transportAvailable &&
+            reconnectJob?.isActive != true
+          ) {
+            launchBoundedReconnect(preferredDevice = candidate)
           }
-        val transportAvailable =
-          (candidate?.protocol == ProtocolType.BLUETOOTH_HID &&
-            !bluetoothHidManager.isUserDisconnected.value) ||
-            (candidate?.protocol != ProtocolType.BLUETOOTH_HID &&
-              networkMonitor.state.value.isLocalNetworkAvailable)
-        if (candidate != null &&
-          !sessionRepository.isUserDisconnected.value &&
-          transportAvailable &&
-          reconnectJob?.isActive != true
-        ) {
-          launchBoundedReconnect(preferredDevice = candidate)
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (t: Throwable) {
+          CrashReportStore.recordHandledError(
+            component = "AutoReconnectCoordinator.sessionCollector",
+            throwable = t,
+          )
         }
       }
     }

@@ -1,5 +1,6 @@
 package com.example.nexremote.drivers
 
+import com.example.nexremote.core.common.CrashReportStore
 import com.example.nexremote.core.common.DispatcherProvider
 import com.example.nexremote.core.common.NetworkInputValidator
 import com.example.nexremote.core.common.NexRemoteError
@@ -64,7 +65,12 @@ class SamsungTizenRemoteDriver @Inject constructor(
     private const val CONTROL_HANDSHAKE_TIMEOUT_MS = 8_000L
   }
 
-  private val scope = CoroutineScope(SupervisorJob() + dispatchers.io)
+  private val scope =
+    CoroutineScope(
+      SupervisorJob() +
+        dispatchers.io +
+        CrashReportStore.coroutineExceptionHandler("SamsungTizenRemoteDriver"),
+    )
   private val json = Json { ignoreUnknownKeys = true }
   private val sessionMutex = Mutex()
   private val pairingMutex = Mutex()
